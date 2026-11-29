@@ -35,6 +35,12 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
+      # AGENTS.md § 1: the Java and Bun ports are clients. A socket server in one would be a second watcher; the check
+      # fails the build instead, so the rule is enforced rather than remembered.
+      - name: Only the Zig engine hosts a daemon
+        working-directory: fs-meta
+        run: bun scripts/check-no-foreign-daemon.mjs
+
       - name: Install JavaScript dependencies
         working-directory: fs-meta
         run: bun install --frozen-lockfile
