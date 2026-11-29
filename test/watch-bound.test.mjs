@@ -44,14 +44,20 @@ function cli(env, ...args) {
   return result.stdout.toString();
 }
 
-/** Poll a predicate; the daemon's log lines arrive asynchronously. */
+/** Poll a predicate; the daemon's log lines arrive asynchronously. A predicate that throws (a `daemon status`
+ *  before the socket exists) is a "not yet", not a test failure: that is exactly the state being waited out. */
 async function eventually(predicate, message, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
+  let last = null;
   while (Date.now() < deadline) {
-    if (await predicate()) return;
+    try {
+      if (await predicate()) return;
+    } catch (error) {
+      last = error;
+    }
     await Bun.sleep(50);
   }
-  throw new Error(message);
+  throw new Error(`${message}${last ? `: ${last.message}` : ''}`);
 }
 
 if (!linux) {
@@ -125,8 +131,9 @@ if (!linux) {
         expect(armed[2]).toContain('honoured by this backend');
 
         // The tree arm: the served root's own log reports the registration count. A nested repository with 40
-        // directories is the case that would balloon without `shouldWatchTree`.
-        const rootLog = join(runtime, 'roots', `${id}.log`);
+        // directories is the case that would balloon without `shouldWatchTree`. Root logs live under
+        // `<base>/logs/`, not next to the root sockets (`daemon/paths.zig` § rootLog).
+        const rootLog = join(runtime, 'logs', `${id}.log`);
         await eventually(() => existsSync(rootLog) && readFileSync(rootLog, 'utf8').includes('watching:'), 'the tree arm was never armed');
         const watching = readFileSync(rootLog, 'utf8').match(/watching: (\d+) registration\(s\)/);
         expect(watching).not.toBeNull();

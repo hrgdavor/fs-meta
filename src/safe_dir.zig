@@ -133,6 +133,22 @@ pub fn openExistingDirectory(
     sub_path: []const u8,
     options: OpenOptions,
 ) !?std.Io.Dir {
+    // Classify first, exactly as `openOrCreateDirectory` does. POSIX `O_NOFOLLOW` reports a link as ELOOP only
+    // when it is not combined with `O_DIRECTORY`; `openDir` sets both on Linux, where a symlink to a directory is
+    // refused with ENOTDIR instead. The pre-open lstat is what keeps the error `MetaDirSymlink` on every POSIX
+    // target; the no-follow open below remains the security boundary, so a link swapped in after this stat is
+    // still refused (as `MetaDirNotDirectory`).
+    if (parent.statFile(io, sub_path, .{ .follow_symlinks = false })) |stat| {
+        switch (stat.kind) {
+            .directory => {},
+            .sym_link, .unknown => return error.MetaDirSymlink,
+            else => return error.MetaDirNotDirectory,
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    }
+
     const dir = parent.openDir(io, sub_path, .{
         .access_sub_paths = true,
         .iterate = options.iterate,

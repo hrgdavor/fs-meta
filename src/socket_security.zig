@@ -240,7 +240,9 @@ test "the process's own peer is the identity the kernel reports for its own sock
     // The mode is the first control: narrow the socket before anything is accepted, then read it back.
     try restrictSocketFile(io, socket_path);
     const stat = try created.dir.statFile(io, "socket", .{});
-    try std.testing.expectEqual(@as(u32, private_socket_mode), @intFromEnum(stat.permissions));
+    // `Permissions` carries the POSIX file-type bits too (Linux reports S_IFSOCK | 0600 here), so compare the
+    // permission bits the mode is about, not the whole value.
+    try std.testing.expectEqual(@as(u32, private_socket_mode), stat.permissions.toMode() & 0o777);
 
     // A connection from this process is this process's own identity — what the kernel says, not what we assume.
     const client = try address.connect(io);
@@ -277,13 +279,14 @@ test "a private directory is created 0700 and an existing wider one is narrowed"
     var parent = try std.Io.Dir.openDirAbsolute(io, parent_abs, .{});
     defer parent.close(io);
     const ours = try parent.statFile(io, name, .{});
-    try std.testing.expectEqual(@as(u32, private_dir_mode), @intFromEnum(ours.permissions));
+    // As above: the file-type bits (S_IFDIR on Linux) are not part of the mode being asserted.
+    try std.testing.expectEqual(@as(u32, private_dir_mode), ours.permissions.toMode() & 0o777);
 
     // An operator's `0755` directory (an older release, a hand-made runtime dir) is narrowed, not accepted.
     if (std.posix.mode_t != u0) {
         try parent.setFilePermissions(io, name, @enumFromInt(0o755), .{});
         try ensurePrivateDir(io, relative);
         const narrowed = try parent.statFile(io, name, .{});
-        try std.testing.expectEqual(@as(u32, private_dir_mode), @intFromEnum(narrowed.permissions));
+        try std.testing.expectEqual(@as(u32, private_dir_mode), narrowed.permissions.toMode() & 0o777);
     }
 }

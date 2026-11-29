@@ -63,7 +63,7 @@ export const KIND = {
   APP_BATCH_END: 0x15,
 };
 
-/** The protocol this client speaks: major 1, minor 6 (`0x0106`). It subscribes with the original form; the
+/** The protocol this client speaks: major 1, minor 7 (`0x0107`). It subscribes with the original form; the
  *  staged-build frames are for clients that opt into `SUBSCRIBE_V2`/`SUBSCRIBE_V3` (`FORMAT.socket.md` § BUILD_STAGES),
  *  and `APP_BATCH_*` lets a builder publish its own output (§ APP_BATCHES). */
 export const PROTOCOL = 0x0107;

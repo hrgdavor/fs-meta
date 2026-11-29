@@ -426,7 +426,11 @@ fn hashFile(io: std.Io, dir: std.Io.Dir, name: []const u8, mode: HashMode) !Hash
     }
 
     var buffer: [64 * 1024]u8 = undefined;
-    var reader = file.reader(io, &buffer);
+    // The Reader's own buffer must be different memory from the destination: `readSliceShort` copies whatever the
+    // Reader has buffered into the destination with `@memcpy`, which refuses overlapping slices in Debug builds. With
+    // one array for both, the Linux test runner panicked with "arguments alias" (std/Io/Reader.zig readSliceShort).
+    var read_buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &read_buffer);
     while (true) {
         const count = try reader.interface.readSliceShort(&buffer);
         if (count == 0) break;

@@ -109,7 +109,10 @@ fn confirmRepo(io: std.Io, parent: std.Io.Dir, name: []const u8) Kind {
     var head = child.openFile(io, ".git/HEAD", .{ .allow_directory = false }) catch return .none;
     defer head.close(io);
     var buffer: [128]u8 = undefined;
-    var reader = head.reader(io, &buffer);
+    // Different memory from the Reader's own buffer: `readSliceShort` memcpys buffered bytes into the destination
+    // and Debug-mode `@memcpy` refuses an overlap (the same trap scan.zig's streaming hash had).
+    var read_buffer: [128]u8 = undefined;
+    var reader = head.reader(io, &read_buffer);
     const count = reader.interface.readSliceShort(&buffer) catch return .none;
     const first_line = std.mem.sliceTo(buffer[0..count], '\n');
     if (std.mem.startsWith(u8, first_line, "ref: ")) return .repo;

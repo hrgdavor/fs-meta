@@ -196,7 +196,7 @@ function helloFrame() {
   const bytes = Buffer.alloc(8 + 24);
   bytes.writeUInt16LE(KIND.HELLO, 0);
   bytes.writeUInt32LE(24, 4);
-  bytes.writeUInt16LE(0x0106, 8); // protocol: major 1, minor 6 (STATE, GIT_EVENT, barrier, stage batch, replay cursor, app batches)
+  bytes.writeUInt16LE(0x0107, 8); // protocol: major 1, minor 7 (STATE, GIT_EVENT, barrier, stage batch, replay cursor, app batches, app identities)
   bytes.writeUInt16LE(ENTRY_SIZE, 10);
   bytes.writeUInt8(0, 12); // hash_algorithm 0 = wyhash64
   bytes.writeUInt8(1, 13); // role 1 = client
@@ -357,7 +357,7 @@ function expectHello(frame) {
   expect(frame.kind).toBe(KIND.HELLO);
   expect(frame.flags).toBe(0);
   expect(frame.length).toBe(24);
-  expect(frame.payload.readUInt16LE(0)).toBe(0x0106);
+  expect(frame.payload.readUInt16LE(0)).toBe(0x0107);
   expect(frame.payload.readUInt16LE(2)).toBe(ENTRY_SIZE);
   expect(frame.payload.readUInt8(5)).toBe(0); // role = server
 }
@@ -2531,6 +2531,10 @@ describe('hooks: the file half, the spool, and the git events it feeds', () => {
         await drainFrames(peer);
         const before = rootStatusOf(m, id).head_batch;
 
+        // A branch checkout updates HEAD, not a ref, so on some git versions it fires no `reference-transaction`
+        // hook at all. Make the ref transaction explicit so the start/finish pair this case asserts exists on every
+        // supported git, instead of depending on what a checkout's internals happen to do.
+        git(repo, 'update-ref', 'refs/heads/probe', 'HEAD');
         git(repo, 'checkout', '-q', 'feature');
         // `post-checkout` is the last hook a checkout fires, so waiting for its `branch` finish means the whole
         // operation is in the log — the earlier ref-transaction and index finishes arrive in the ticks before it.
@@ -2628,6 +2632,9 @@ describe('hooks: the file half, the spool, and the git events it feeds', () => {
       const hooksDir = join(repo, '.git', 'hooks');
       const original = '#!/bin/sh\nprintf "post-checkout %s\\n" "$*" >> "$(git rev-parse --show-toplevel)/user-hook.log"\nexit 0\n';
       writeFileSync(join(hooksDir, 'post-checkout'), original);
+      // A real hook is executable; without the bit git would not run it and the chained wrapper correctly skips it
+      // (`if [ -x ... ]`), so the chaining assertion below would be testing a hook git would have refused anyway.
+      chmodSync(join(hooksDir, 'post-checkout'), 0o755);
 
       // The root is recorded once, by a daemon that is then stopped: the `gitwatch` answer must come from roots.json.
       const daemon = startDaemon(m);

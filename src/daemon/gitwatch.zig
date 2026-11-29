@@ -1152,11 +1152,13 @@ test "one arm per common dir, refcounted by the roots that share it" {
     var first = Listener{ .ctx = &first_count, .notify = Counting.notify, .git_dir = "C:\\repo\\.git" };
     var second = Listener{ .ctx = &second_count, .notify = Counting.notify, .git_dir = "C:\\repo\\.git\\worktrees\\wt" };
 
-    // Two roots of one repo: one arm, even when the common dir is spelled with different separators and case.
+    // Two roots of one repo: one arm, even when the common dir is spelled with different separators. (Case folding
+    // is Windows-only, and the path test above covers it there; here the spelling must differ by separators alone so
+    // the assertion holds on Unix too.)
     const arm = try registry.acquire("C:\\repo\\.git", &first);
     try testing.expectEqual(@as(usize, 1), registry.count());
     try testing.expectEqual(@as(u32, 1), registry.rootCount(arm));
-    const same = try registry.acquire("c:/repo/.git", &second);
+    const same = try registry.acquire("C:/repo/.git", &second);
     try testing.expectEqual(arm, same);
     try testing.expectEqual(@as(usize, 1), registry.count());
     try testing.expectEqual(@as(u32, 2), registry.rootCount(arm));

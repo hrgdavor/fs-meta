@@ -1,6 +1,6 @@
 # Build artifacts and staged builds
 
-**Status:** B1–B13 are implemented (protocol `0x0106`, the barrier, `.fs-meta/build.json`, the `stage` ignore source,
+**Status:** B1–B13 are implemented (protocol `0x0107`, the barrier, `.fs-meta/build.json`, the `stage` ignore source,
 the stage state/trio/batches under `.fs-meta/stages/<NN>/`, streaming stage-batch frames while the walk runs, the
 one-shot `fsmeta stage status|scan|diff` CLI, `SUBSCRIBE_V3`/`from_stage_batch` replay, the scp-like publisher
 example, `root status` stage counters and a builder timeout, app-published batches and their tracked-output case,

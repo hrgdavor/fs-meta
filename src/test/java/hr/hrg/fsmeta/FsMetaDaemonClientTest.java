@@ -246,7 +246,7 @@ class FsMetaDaemonClientTest {
 
     private static byte[] helloPayload(long generation) {
         ByteBuffer payload = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
-        payload.putShort((short) 0x0106);
+        payload.putShort((short) 0x0107);
         payload.putShort((short) 64);
         payload.put((byte) 0);
         payload.put((byte) 0); // server

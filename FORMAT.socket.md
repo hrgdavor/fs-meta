@@ -321,7 +321,7 @@ apart; coalescing is per `(kind, phase)` per pass, not per operation.
 8. **A late subscriber is not replayed a finish.** Git events are a live signal, not a log: a client that subscribes
    after one was flushed learns the state from the batch. The history of git operations is `root status`'s job.
 
-**Git events are a daemon feature.** `fsmeta serve` announces `0x0106` and never emits `0x0a` (or `0x09`, or the
+**Git events are a daemon feature.** `fsmeta serve` announces `0x0107` and never emits `0x0a` (or `0x09`, or the
 staged-build frames): it has no scheduler and no git handling, so a consumer of `serve` gets batches only — the same
 asymmetry `STATE` already has.
 
@@ -623,12 +623,13 @@ greet at once, and no state machine whose order can deadlock.
 The layout above is the format. Three of its values are this implementation's choice, and they are pinned here so a
 client author reads them instead of inferring them from the server's bytes.
 
-**`protocol` is `0x0106`** — major 1, minor 6. A client must use major 1; a different major is
+**`protocol` is `0x0107`** — major 1, minor 7. A client must use major 1; a different major is
 `unsupported-version`. The minor is negotiated by allowance, as above. Minor 1 is the `STATE` frame (§ STATE), minor
 2 is `GIT_EVENT` (§ GIT_EVENT), minor 3 is the staged-build barrier, minor 4 adds the streamed stage batch, minor 5
-adds `SUBSCRIBE_V3` with the stage-batch replay cursor (§ BUILD_STAGES), and minor 6 adds the app-published
-`APP_BATCH_*` frames (§ APP_BATCHES); there are no deployed clients, so each bump was made once and every
-implementation was updated together — no capability bit gates either, and a `0x0100`–`0x0105` caller is still
+adds `SUBSCRIBE_V3` with the stage-batch replay cursor (§ BUILD_STAGES), minor 6 adds the app-published
+`APP_BATCH_*` frames (§ APP_BATCHES), and minor 7 lets an app batch supply each file's identity instead of making
+the daemon hash it again; there are no deployed clients, so each bump was made once and every
+implementation was updated together — no capability bit gates either, and a `0x0100`–`0x0106` caller is still
 accepted because the major matches. A minor-2 client that does not know `0x0a` must refuse it rather than skip it (an
 unknown kind closes the connection), which is why the bump is a bump: a reader must be able to say "I do not know
 this frame".

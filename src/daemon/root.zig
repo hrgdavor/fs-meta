@@ -814,13 +814,16 @@ pub const RootRuntime = struct {
         const io = self.io;
         self.stopping.store(true, .release);
 
-        // The subscribers are told and closed first: a `STATE` before the connection ends is what lets a client
-        // stop waiting instead of timing out, and closing the stream is what ends each connection task.
+        // The subscribers are told and shut down first: a `STATE` before the connection ends is what lets a client
+        // stop waiting instead of timing out, and shutting the socket down is what wakes a connection task blocked
+        // in `readLoop`. Closing the descriptor alone is not enough on every backend (Linux: a task blocked in
+        // `recv` stays blocked when another task calls `close`); the task still owns the close, so the descriptor
+        // is closed exactly once, in `connectionTask`'s defer.
         self.lock();
         self.broadcastState();
         for (self.subscribers.items) |subscriber| {
             subscriber.alive = false;
-            subscriber.stream.close(io);
+            subscriber.stream.shutdown(io, .both) catch {};
         }
         self.subscribers.clearRetainingCapacity();
         self.machine.clients = 0;

@@ -30,7 +30,7 @@ const format = @import("format.zig");
 /// generated file again. There are no deployed
 /// clients, so the minor bump is the whole compatibility story: every implementation is updated together, and no
 /// capability bit gate is carried for a population of zero. A `0x0100` peer is still accepted — `checkHello` compares
-/// majors — but it will not understand `0x09`, `0x0A` or `0x0B`–`0x15`, which is why the daemon speaks `0x0106` and
+/// majors — but it will not understand `0x09`, `0x0A` or `0x0B`–`0x15`, which is why the daemon speaks `0x0107` and
 /// the document says so. `fsmeta serve` announces the same version and simply never emits the daemon-only frames.
 pub const protocol: u16 = 0x0107;
 
