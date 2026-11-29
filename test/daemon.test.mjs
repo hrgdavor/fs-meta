@@ -1478,6 +1478,34 @@ describe('the CLI contract: exit codes', () => {
   }, 60000);
 
   unixTest(
+    'roots list --json is a whole document beyond the old 8 KiB output buffer',
+    async () => {
+      // The CLI used to format every reply into one 8192-byte fixed buffer; a longer `roots list` made `print`
+      // write nothing at all and still exit 0, which a consumer sees as `JSON.parse('')` ("Unexpected EOF"). Ten
+      // roots on a short path are already past the old cap; the assertion is on the parsed document, so it does
+      // not depend on how long the runner's checkout path happens to be.
+      const m = machine();
+      const daemon = startDaemon(m);
+      try {
+        await waitForDaemon(m);
+        for (let index = 0; index < 10; index += 1) {
+          const root = join(m.home, `listed-${index}`);
+          mkdirSync(root, { recursive: true });
+          addRoot(m, root);
+        }
+        const listing = cliOk(m, 'roots', 'list', '--json');
+        expect(listing.out.length).toBeGreaterThan(8192);
+        expect(JSON.parse(listing.out).roots).toHaveLength(10);
+      } catch (error) {
+        throw new Error(`${error.message}\ndaemon output:\n${daemon.output.text}`);
+      } finally {
+        await stopDaemon(daemon);
+      }
+    },
+    60000,
+  );
+
+  unixTest(
     'a control request from another protocol version is refused with 5',
     async () => {
       const m = machine();

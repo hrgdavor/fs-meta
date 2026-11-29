@@ -1152,20 +1152,23 @@ pub fn formatBytes(bytes: u64, buffer: *[32]u8) []const u8 {
     return std.fmt.bufPrint(buffer, "{d:.1} GiB", .{mib / 1024.0}) catch "?";
 }
 
+// The CLI's output can be a whole `--json` reply (`roots list`, `root status`), so it is streamed instead of being
+// formatted into one fixed buffer: a reply that outgrew the buffer used to make `print` return without writing
+// anything, leaving the caller with valid exit 0 and zero stdout (`JSON.parse('')` -> "Unexpected EOF").
 fn print(io: std.Io, comptime format_text: []const u8, args: anytype) void {
     var buffer: [8192]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    writer.print(format_text, args) catch return;
-    writer.writeByte('\n') catch return;
-    std.Io.File.stdout().writeStreamingAll(io, writer.buffered()) catch {};
+    var writer = std.Io.File.stdout().writerStreaming(io, &buffer);
+    writer.interface.print(format_text, args) catch return;
+    writer.interface.writeByte('\n') catch return;
+    writer.flush() catch {};
 }
 
 fn printError(io: std.Io, comptime format_text: []const u8, args: anytype) void {
     var buffer: [8192]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    writer.print("fsmeta: ", .{}) catch return;
-    writer.print(format_text, args) catch return;
-    std.Io.File.stderr().writeStreamingAll(io, writer.buffered()) catch {};
+    var writer = std.Io.File.stderr().writerStreaming(io, &buffer);
+    writer.interface.print("fsmeta: ", .{}) catch return;
+    writer.interface.print(format_text, args) catch return;
+    writer.flush() catch {};
 }
 
 fn fail(io: std.Io, comptime format_text: []const u8, args: anytype) noreturn {
@@ -1180,11 +1183,11 @@ fn refuse(io: std.Io, comptime format_text: []const u8, args: anytype) noreturn 
 
 fn exitWith(io: std.Io, code: u8, comptime format_text: []const u8, args: anytype) noreturn {
     var buffer: [8192]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    writer.print("fsmeta: ", .{}) catch {};
-    writer.print(format_text, args) catch {};
-    writer.writeByte('\n') catch {};
-    std.Io.File.stderr().writeStreamingAll(io, writer.buffered()) catch {};
+    var writer = std.Io.File.stderr().writerStreaming(io, &buffer);
+    writer.interface.print("fsmeta: ", .{}) catch {};
+    writer.interface.print(format_text, args) catch {};
+    writer.interface.writeByte('\n') catch {};
+    writer.flush() catch {};
     std.process.exit(code);
 }
 
