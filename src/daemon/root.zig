@@ -573,6 +573,9 @@ pub const RootRuntime = struct {
     claim: ?reaper.Claim = null,
     subscribers: std.ArrayListUnmanaged(*Subscriber) = .empty,
     group: std.Io.Group = .init,
+    /// The connection tasks, in their own group so a shutdown can cancel a blocked read without cancelling the
+    /// accept loop (cancelling an in-flight accept aborts on Windows; a read has no such problem).
+    connections: std.Io.Group = .init,
     /// The root path is gone: reported, not dropped, and recovered when it comes back.
     missing: bool = false,
     /// The last failure, for `root status --json` and the log. Owned by the arena.
@@ -837,8 +840,15 @@ pub const RootRuntime = struct {
         // cancelled status to `unreachable`, so it aborts the process rather than returning an error.
         wakeAcceptor(io, self.socket_path);
 
-        // Then wait for the tasks to finish. `Group.cancel` is deliberately not used: it cancels an in-flight
-        // accept, which is the same abort by another route.
+        // The connection tasks may still be blocked in a read that `shutdown` did not wake on this backend
+        // (Windows has no equivalent of the POSIX wake-on-shutdown for every I/O mode). They have their own
+        // group precisely so this cancel is available: a blocked read returns `error.Canceled`, `readLoop`
+        // breaks, and the task's defer closes the stream. The accept loop is not in this group.
+        self.connections.cancel(io);
+        self.connections.await(io) catch {};
+
+        // Then wait for the accept and scheduler tasks. `Group.cancel` is deliberately not used on `group`:
+        // it cancels an in-flight accept, which is the same abort by another route.
         self.group.await(io) catch {};
 
         if (self.server) |*listener| listener.deinit(io);
@@ -2765,7 +2775,7 @@ pub const RootRuntime = struct {
                 stream.close(io);
                 return;
             }
-            self.group.concurrent(io, connectionTask, .{ self, stream }) catch {
+            self.connections.concurrent(io, connectionTask, .{ self, stream }) catch {
                 server.refuse(io, stream, .protocol, "the daemon cannot start a connection task", .{});
                 stream.close(io);
             };
