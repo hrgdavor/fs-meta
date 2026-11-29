@@ -30,7 +30,7 @@ import java.util.List;
 public final class FsMetaDaemonClient implements AutoCloseable {
 
     /** The fixed protocol major/minor this client speaks ({@code FORMAT.socket.md} § Versioning). */
-    public static final int PROTOCOL = 0x0106;
+    public static final int PROTOCOL = 0x0107;
     /** Subscribe after the daemon's current generation. */
     public static final long LATEST = -1;
     /** The largest stage number a {@code SUBSCRIBE_V2}/{@code SUBSCRIBE_V3} may name. */
@@ -247,6 +247,9 @@ public final class FsMetaDaemonClient implements AutoCloseable {
     /** `APP_BATCH_FILE.change`: the file was removed by the app. */
     public static final int APP_CHANGE_DELETE = 1;
 
+    /** `APP_BATCH_START.flags` bit 0: every file in the batch carries its identity (protocol 0x0107). */
+    public static final int APP_FLAG_HASHES = 0x01;
+
     /** Open an app-published batch (`APP_BATCH_START`, protocol 0x0106).
      *
      * @param batchId the app's id; several batches may be open at once on one connection
@@ -254,11 +257,23 @@ public final class FsMetaDaemonClient implements AutoCloseable {
      * @param startedNs the app's clock, diagnostics only
      */
     public void sendAppBatchStart(long batchId, int stage, long startedNs) throws IOException {
+        sendAppBatchStart(batchId, stage, startedNs, 0);
+    }
+
+    /**
+     * Opens an app-published batch with explicit flags.
+     *
+     * <p>{@link #APP_FLAG_HASHES} declares that every {@link #sendAppBatchFileWithIdentity} frame carries the content
+     * hash, size and mtime the app saw (protocol 0x0107). The daemon verifies the stat and uses the supplied hash
+     * only when both match.</p>
+     */
+    public void sendAppBatchStart(long batchId, int stage, long startedNs, int flags) throws IOException {
         if (stage < 0 || stage > MAX_STAGE) throw new IllegalArgumentException("stage outside 0.." + MAX_STAGE);
+        if ((flags & ~APP_FLAG_HASHES) != 0) throw new IllegalArgumentException("reserved app batch flag");
         ByteBuffer payload = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
         payload.putLong(batchId);
         payload.putShort((short) stage);
-        payload.putShort((short) 0);
+        payload.putShort((short) flags);
         payload.putLong(startedNs);
         writeFrame(channel, 0x13, payload.array());
     }
@@ -276,6 +291,33 @@ public final class FsMetaDaemonClient implements AutoCloseable {
         payload.putLong(batchId);
         payload.put((byte) change);
         payload.putShort((short) encoded.length);
+        payload.put(encoded);
+        writeFrame(channel, 0x14, payload.array());
+    }
+
+    /**
+     * Names one file together with the identity the app computed for it (protocol 0x0107).
+     *
+     * <p>Only legal in a batch opened with {@link #APP_FLAG_HASHES}. The hash is the WyHash of the raw bytes — the
+     * daemon compares {@code size} and {@code mtimeNs} with its own stat and falls back to hashing when they differ,
+     * so a stale identity is never recorded.</p>
+     */
+    public void sendAppBatchFileWithIdentity(long batchId, String name, int change, long contentHash, long size,
+                                             long mtimeNs) throws IOException {
+        if (change != APP_CHANGE_UPSERT && change != APP_CHANGE_DELETE) {
+            throw new IllegalArgumentException("unknown app batch change " + change);
+        }
+        byte[] encoded = name.getBytes(StandardCharsets.UTF_8);
+        if (encoded.length == 0 || encoded.length > 0xffff) {
+            throw new IllegalArgumentException("file name outside 1..65535 UTF-8 bytes");
+        }
+        ByteBuffer payload = ByteBuffer.allocate(35 + encoded.length).order(ByteOrder.LITTLE_ENDIAN);
+        payload.putLong(batchId);
+        payload.put((byte) change);
+        payload.putShort((short) encoded.length);
+        payload.putLong(contentHash);
+        payload.putLong(size);
+        payload.putLong(mtimeNs);
         payload.put(encoded);
         writeFrame(channel, 0x14, payload.array());
     }

@@ -191,6 +191,59 @@ class FsMetaDaemonClientTest {
         }
     }
 
+    @Test
+    void appBatchWithIdentitiesAreSentWithTheHashFlag() throws Exception {
+        try (FakeServer server = FakeServer.start()) {
+            List<Frame> control = new ArrayList<>();
+            AtomicReference<Throwable> serverFailure = new AtomicReference<>();
+            Thread peer = new Thread(() -> {
+                try (SocketChannel channel = server.accept()) {
+                    assertEquals(0x01, readFrame(channel).kind);
+                    writeFrame(channel, 0x01, helloPayload(0));
+                    assertEquals(0x12, readFrame(channel).kind);
+                    control.add(readFrame(channel));
+                    control.add(readFrame(channel));
+                    control.add(readFrame(channel));
+                } catch (Throwable failure) {
+                    serverFailure.set(failure);
+                }
+            });
+            peer.start();
+            try (FsMetaDaemonClient client = FsMetaDaemonClient.connect(server.path, 0, 0, 0, false,
+                    List.of(), List.of())) {
+                client.sendAppBatchStart(8, 1, 100, FsMetaDaemonClient.APP_FLAG_HASHES);
+                client.sendAppBatchFileWithIdentity(8, "build/classes/B.class",
+                        FsMetaDaemonClient.APP_CHANGE_UPSERT, 0x1234_5678L, 512L, 7L);
+                client.sendAppBatchEnd(8, FsMetaDaemonClient.BUILD_OK);
+            }
+            peer.join(5000);
+            if (serverFailure.get() != null) throw new AssertionError(serverFailure.get());
+
+            // The start frame must declare the hash flag, or the daemon refuses the 35-byte file frames.
+            assertEquals(0x13, control.get(0).kind);
+            ByteBuffer start = little(control.get(0).payload);
+            assertEquals(8L, start.getLong());
+            assertEquals(1, Short.toUnsignedInt(start.getShort()));
+            assertEquals(FsMetaDaemonClient.APP_FLAG_HASHES, Short.toUnsignedInt(start.getShort()));
+
+            // The file frame keeps the name and adds the identity after the name length.
+            assertEquals(0x14, control.get(1).kind);
+            ByteBuffer file = little(control.get(1).payload);
+            assertEquals(8L, file.getLong());
+            assertEquals(FsMetaDaemonClient.APP_CHANGE_UPSERT, Byte.toUnsignedInt(file.get()));
+            int nameLength = Short.toUnsignedInt(file.getShort());
+            assertEquals(0x1234_5678L, file.getLong());
+            assertEquals(512L, file.getLong());
+            assertEquals(7L, file.getLong());
+            byte[] name = new byte[nameLength];
+            file.get(name);
+            assertEquals("build/classes/B.class", new String(name, StandardCharsets.UTF_8));
+            assertEquals(35 + nameLength, control.get(1).payload.length);
+        } catch (UnsupportedOperationException | IOException unsupported) {
+            Assumptions.abort("Unix domain sockets are unavailable on this host: " + unsupported.getMessage());
+        }
+    }
+
     private static byte[] helloPayload(long generation) {
         ByteBuffer payload = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
         payload.putShort((short) 0x0106);
