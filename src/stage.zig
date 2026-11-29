@@ -63,6 +63,17 @@ pub const IngestKind = enum { upsert, delete };
 pub const IngestChange = struct {
     name: []const u8,
     kind: IngestKind,
+    /// The identity the app computed, when its batch declared `wire.app_batch_flag_hash`. It is trusted only for the
+    /// raw hash mode (`.none`), because every other mode normalises bytes and only the daemon can do that; and only
+    /// when the stat still matches what the app saw, so a file that changed in between is hashed instead.
+    identity: ?AppIdentity = null,
+};
+
+/// The `content_hash, size, mtime` triple an app reports for one file it wrote.
+pub const AppIdentity = struct {
+    content_hash: u64,
+    size_bytes: u64,
+    mtime_ns: u64,
 };
 
 /// One change as the scanner settles it. The entry carries the change bit, so a stream writer can hand it to
@@ -307,7 +318,7 @@ pub fn ingest(
             const entry = switch (change.kind) {
                 .delete => trackedDeleteEntry(change.name),
                 .upsert => blk: {
-                    const fact = try factForPath(arena, io, root, change.name, stage.hash_mode);
+                    const fact = try factForChange(arena, io, root, change, stage.hash_mode);
                     break :blk factEntry(fact, .changed);
                 },
             };
@@ -320,7 +331,7 @@ pub fn ingest(
             .delete => try removeFact(arena, &by_name, change.name),
             .upsert => {
                 try ensureParentDirs(arena, io, root, &by_name, change.name);
-                const fact = try factForPath(arena, io, root, change.name, stage.hash_mode);
+                const fact = try factForChange(arena, io, root, change, stage.hash_mode);
                 try by_name.put(arena, fact.name, fact);
             },
         }
@@ -501,6 +512,39 @@ fn ensureParentDirs(
 
 /// Stat and hash one path an app reported. The pre/post stat is the same stability rule the folder walker uses:
 /// a file that moved while it was hashed is not a settled artifact.
+/// The fact for one reported path: the app's identity when it can be trusted, else the daemon's own hash.
+///
+/// A supplied hash is used only for the raw hash mode and only when the stat still matches the size and mtime the app
+/// reported; anything else falls back to `factForPath`, so a stale or mode-mismatched identity can never enter the
+/// stage state.
+fn factForChange(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    change: IngestChange,
+    hash_mode: build_config.HashMode,
+) !scan.Fact {
+    const identity = change.identity orelse return factForPath(arena, io, root, change.name, hash_mode);
+    if (hash_mode != .none) return factForPath(arena, io, root, change.name, hash_mode);
+    const full = try joinPath(arena, root, change.name);
+    const stat = std.Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch return factForPath(arena, io, root, change.name, hash_mode);
+    if (stat.kind != .file) return factForPath(arena, io, root, change.name, hash_mode);
+    if (stat.size != identity.size_bytes or mtimeNs(stat.mtime) != identity.mtime_ns) {
+        return factForPath(arena, io, root, change.name, hash_mode);
+    }
+    const id = fileIdFor(arena, io, full);
+    return .{
+        .name = try arena.dupe(u8, change.name),
+        .kind = .regular_file,
+        .mtime_ns = identity.mtime_ns,
+        .size_bytes = identity.size_bytes,
+        .content_hash = identity.content_hash,
+        .hash_lf = false,
+        .file_id_lo = id.lo,
+        .file_id_hi = id.hi,
+    };
+}
+
 fn factForPath(arena: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, hash_mode: build_config.HashMode) !scan.Fact {
     const full = try joinPath(arena, root, name);
     const stat = try std.Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false });

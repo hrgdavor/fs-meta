@@ -24,13 +24,15 @@ const format = @import("format.zig");
 /// `0x0101` adds the `STATE` frame (§ STATE), `0x0102` adds `GIT_EVENT` (§ GIT_EVENT), `0x0103` adds the staged-build
 /// barrier (`SUBSCRIBE_V2`, `BUILD_STARTED`, `BUILD_DONE`, `STAGE_READY`), `0x0104` adds the streamed stage batch
 /// (`STAGE_BATCH_START`, `STAGE_CHANGE_ENTRY`, `STAGE_BATCH_END`), `0x0105` adds `SUBSCRIBE_V3` with its
-/// `from_stage_batch` replay cursor, and `0x0106` adds the app-published batch frames (§ APP_BATCHES) so a builder
-/// can report its own output without the daemon scanning the whole stage folder. There are no deployed
+/// `from_stage_batch` replay cursor, `0x0106` adds the app-published batch frames (§ APP_BATCHES) so a builder
+/// can report its own output without the daemon scanning the whole stage folder, and `0x0107` lets such a batch
+/// supply each file's content hash, size and mtime (`app_batch_flag_hash`) instead of making the daemon read every
+/// generated file again. There are no deployed
 /// clients, so the minor bump is the whole compatibility story: every implementation is updated together, and no
 /// capability bit gate is carried for a population of zero. A `0x0100` peer is still accepted — `checkHello` compares
 /// majors — but it will not understand `0x09`, `0x0A` or `0x0B`–`0x15`, which is why the daemon speaks `0x0106` and
 /// the document says so. `fsmeta serve` announces the same version and simply never emits the daemon-only frames.
-pub const protocol: u16 = 0x0106;
+pub const protocol: u16 = 0x0107;
 
 /// The prefix is 8 bytes: `u16 kind`, `u16 flags`, `u32 length`.
 pub const prefix_size = 8;
@@ -518,8 +520,18 @@ pub const StageBatchEnd = struct {
 /// `APP_BATCH_START`: `u64 batch_id`, `u16 stage`, `u16 flags`, `u64 started_ns`.
 pub const app_batch_start_size = 20;
 
+/// `APP_BATCH_START.flags` bit 0: the batch supplies each file's content hash, size and mtime in
+/// `APP_BATCH_FILE`. The daemon verifies the stat before trusting the hash and hashes the file itself when the stat
+/// disagrees, so a supplied identity can never describe bytes the daemon did not see.
+pub const app_batch_flag_hash: u16 = 1;
+
 /// `APP_BATCH_FILE`'s fixed header: `u64 batch_id`, `u8 change`, `u16 name_len`, then the name bytes.
 pub const app_batch_file_header_size = 11;
+
+/// The extended header a batch with `app_batch_flag_hash` sends: the 11-byte header followed by
+/// `u64 content_hash, u64 size_bytes, u64 mtime_ns`, then the name bytes. The three values are what the app saw when
+/// it hashed the file; the daemon compares them with its own stat and falls back to hashing on any difference.
+pub const app_batch_file_header_size_hash = 11 + 8 + 8 + 8;
 
 /// `APP_BATCH_END`: `u64 batch_id`, `u8 status`.
 pub const app_batch_end_size = 9;
@@ -556,7 +568,7 @@ pub const AppBatchStart = struct {
     pub fn read(payload: []const u8) ReadError!AppBatchStart {
         if (payload.len != app_batch_start_size) return error.LengthMismatch;
         const flags = std.mem.readInt(u16, payload[10..12], .little);
-        if (flags != 0) return error.UnsupportedFlags;
+        if (flags & ~app_batch_flag_hash != 0) return error.UnsupportedFlags;
         const stage = std.mem.readInt(u16, payload[8..10], .little);
         if (stage > max_stage) return error.InvalidAppBatch;
         return .{
@@ -574,29 +586,52 @@ pub const AppBatchFile = struct {
     batch_id: u64,
     change: AppChange,
     name: []const u8,
+    /// Present only when the batch declared `app_batch_flag_hash`: the identity the app computed for the file.
+    identity: ?AppFileIdentity = null,
 
     pub fn write(self: AppBatchFile, out: []u8) void {
-        std.debug.assert(out.len == prefix_size + app_batch_file_header_size + self.name.len);
-        writePrefix(out[0..prefix_size], .app_batch_file, 0, @intCast(app_batch_file_header_size + self.name.len));
+        const header: usize = if (self.identity == null) app_batch_file_header_size else app_batch_file_header_size_hash;
+        std.debug.assert(out.len == prefix_size + header + self.name.len);
+        writePrefix(out[0..prefix_size], .app_batch_file, 0, @intCast(header + self.name.len));
         const body = out[prefix_size..];
         std.mem.writeInt(u64, body[0..8], self.batch_id, .little);
         body[8] = @intFromEnum(self.change);
         std.mem.writeInt(u16, body[9..11], @intCast(self.name.len), .little);
-        @memcpy(body[app_batch_file_header_size..][0..self.name.len], self.name);
+        if (self.identity) |identity| {
+            std.mem.writeInt(u64, body[11..19], identity.content_hash, .little);
+            std.mem.writeInt(u64, body[19..27], identity.size_bytes, .little);
+            std.mem.writeInt(u64, body[27..35], identity.mtime_ns, .little);
+        }
+        @memcpy(body[header..][0..self.name.len], self.name);
     }
 
     pub fn read(payload: []const u8) ReadError!AppBatchFile {
         if (payload.len < app_batch_file_header_size) return error.LengthMismatch;
         const name_length = std.mem.readInt(u16, payload[9..11], .little);
         if (name_length == 0) return error.InvalidAppBatch;
-        if (payload.len != app_batch_file_header_size + name_length) return error.LengthMismatch;
         if (payload[8] > 1) return error.InvalidAppBatch;
+        const with_identity = payload.len == app_batch_file_header_size_hash + name_length;
+        const without_identity = payload.len == app_batch_file_header_size + name_length;
+        if (!with_identity and !without_identity) return error.LengthMismatch;
+        const header: usize = if (with_identity) app_batch_file_header_size_hash else app_batch_file_header_size;
         return .{
             .batch_id = std.mem.readInt(u64, payload[0..8], .little),
             .change = @enumFromInt(payload[8]),
-            .name = payload[app_batch_file_header_size..],
+            .name = payload[header..],
+            .identity = if (with_identity) .{
+                .content_hash = std.mem.readInt(u64, payload[11..19], .little),
+                .size_bytes = std.mem.readInt(u64, payload[19..27], .little),
+                .mtime_ns = std.mem.readInt(u64, payload[27..35], .little),
+            } else null,
         };
     }
+};
+
+/// The identity an app reports for one file it wrote: content hash, size and modification time as it saw them.
+pub const AppFileIdentity = struct {
+    content_hash: u64,
+    size_bytes: u64,
+    mtime_ns: u64,
 };
 
 /// `APP_BATCH_END` (kind `0x15`, protocol `0x0106`), client to server. `status` is the builder's vocabulary:
@@ -907,8 +942,24 @@ test "the app batch frames round-trip, and malformed batches are refused" {
 
     var bad_flags: [app_batch_start_size]u8 = undefined;
     @memcpy(&bad_flags, start_bytes[prefix_size..]);
-    bad_flags[10] = 1;
+    bad_flags[10] = 2; // bit 1 is still reserved; bit 0 now means "hashes are supplied".
     try testing.expectError(error.UnsupportedFlags, AppBatchStart.read(&bad_flags));
+    var hashed_flags: [app_batch_start_size]u8 = undefined;
+    @memcpy(&hashed_flags, start_bytes[prefix_size..]);
+    hashed_flags[10] = @intCast(app_batch_flag_hash);
+    try testing.expectEqual(app_batch_flag_hash, (try AppBatchStart.read(&hashed_flags)).flags);
+
+    var identified: [prefix_size + app_batch_file_header_size_hash + 7]u8 = undefined;
+    (AppBatchFile{ .batch_id = 9, .change = .upsert, .name = "A.class", .identity = .{
+        .content_hash = 0x1234, .size_bytes = 512, .mtime_ns = 7,
+    } }).write(&identified);
+    const identified_prefix = try readPrefix(identified[0..prefix_size]);
+    try testing.expectEqual(@as(u32, app_batch_file_header_size_hash + 7), identified_prefix.length);
+    const with_identity = try AppBatchFile.read(identified[prefix_size..]);
+    try testing.expectEqualStrings("A.class", with_identity.name);
+    try testing.expectEqual(@as(u64, 0x1234), with_identity.identity.?.content_hash);
+    try testing.expectEqual(@as(u64, 512), with_identity.identity.?.size_bytes);
+    try testing.expectEqual(@as(u64, 7), with_identity.identity.?.mtime_ns);
     var bad_stage: [app_batch_start_size]u8 = undefined;
     @memcpy(&bad_stage, start_bytes[prefix_size..]);
     std.mem.writeInt(u16, bad_stage[8..10], max_stage + 1, .little);

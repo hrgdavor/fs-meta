@@ -459,7 +459,7 @@ sends them gets exactly the `BUILD_*` behavior above.
 ```text
 u64  batch_id           the app's handle; several batches may be open on one connection
 u16  stage              the stage this batch PRODUCES (not the stage the connection consumes)
-u16  flags              reserved, refused when set
+u16  flags              bit 0 = the batch supplies each file's hash, size and mtime; other bits refused
 u64  started_ns         the app's clock, diagnostics only
 ```
 
@@ -474,10 +474,13 @@ stage is what it **produces**. The builder flag is not required — app batches 
 u64  batch_id
 u8   change             0 = upsert (the app wrote it), 1 = delete (the app removed it)
 u16  name_len
+u64  content_hash      only when the batch set app_batch_flag_hash; wyhash64 of the raw bytes
+u64  size_bytes        only with the hash: the size the app saw when it hashed
+u64  mtime_ns          only with the hash: the modification time the app saw (epoch ns)
      name               workspace-relative, `/`-separated, no LF
 ```
 
-The frame is self-delimiting: `length == 11 + name_len`. The daemon does not read the file here; the batch is a unit,
+The frame is self-delimiting: `length == 11 + name_len` without the identity, `length == 35 + name_len` with it. With `app_batch_flag_hash` the daemon **verifies the stat** against `size_bytes` and `mtime_ns` and uses the supplied hash only when both match; otherwise it hashes the file itself, so a stale identity can never enter the stage state. Without the flag the daemon does not read the file here; the batch is a unit,
 and `APP_BATCH_END` is when it hashes the set. A repeated name is the last word within its batch.
 
 **`APP_BATCH_END` (kind `0x15`)**
