@@ -1,5 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+// The package's own metadata. Importing the ZON file is the one version source: `--version` reads this value
+// through the generated `build_options` module instead of a second string in the source tree.
+const zon = @import("build.zig.zon");
 
 // The reference implementation is developed and verified against exactly this compiler. Refusing other versions
 // is deliberate: 0.17 moved the whole I/O surface (`std.Io`), so a different minor version does not build this
@@ -26,6 +29,12 @@ comptime {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    // `fsmeta --version` reports the version in `build.zig.zon`, the same one the package managers publish, so the
+    // binary cannot claim a version the tag and `pom.xml`/`package.json` do not.
+    const version_options = b.addOptions();
+    version_options.addOption([]const u8, "version", zon.version);
+    const build_options_module = version_options.createModule();
 
     // The matcher and the chain come from the pinned `gitignore` dependency (v0.3.5 in build.zig.zon), not from a
     // sibling checkout. They are mounted under their file names, so every `@import("gitignore.zig")` in this tree
@@ -59,6 +68,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ignore.zig", .module = ignore_module },
         .{ .name = "nightwatch", .module = nightwatch_module },
         .{ .name = "socutil", .module = socutil_module },
+        .{ .name = "build_options", .module = build_options_module },
     };
 
     // The engine, and the daemon with it.

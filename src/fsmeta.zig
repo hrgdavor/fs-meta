@@ -41,11 +41,13 @@ const filter_mod = @import("filter.zig");
 const safe_dir = @import("safe_dir.zig");
 const build_config = @import("build_config.zig");
 const stage_mod = @import("stage.zig");
+const build_options = @import("build_options");
 
 const usage =
     \\fsmeta — the fs-meta engine
     \\
     \\usage:
+    \\  fsmeta --version             print the engine version (read from build.zig.zon)
     \\  fsmeta verify  <root>        validate <root>/.fs-meta and report the verdict
     \\  fsmeta scan    <root>        list what the walker sees (no trio written)
     \\  fsmeta ignored <root> [--json]
@@ -113,6 +115,15 @@ pub fn main(init: std.process.Init) !void {
         try write(io, usage);
         return;
     };
+
+    // `--version` (and the bare `version`) before any subcommand parsing: no trio, no daemon, no socket. The value
+    // comes from `build.zig.zon` through `build_options`, so it is the version the tag and the package files carry.
+    if (std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "version")) {
+        const line = try std.fmt.allocPrint(gpa, "fsmeta {s}\n", .{build_options.version});
+        defer gpa.free(line);
+        try write(io, line);
+        return;
+    }
 
     // The stage subcommands have their own option shape (an action before the root), so they are parsed before
     // the engine's positional root/options loop.
