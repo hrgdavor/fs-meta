@@ -13,8 +13,8 @@
             .hash = "gitignore-0.3.5--BNkLoY_AgCTbfF46C_rfbwJGwrHib3cYfkVccWtEnQr",
         },
         .socutil = .{
-            .url = "git+https://github.com/hrgdavor/socutil#v0.1.1",
-            .hash = "socutil-0.1.0-RiGt6T1OAQDoOKRIdKya2eiFzhuLj-fKVnmTwqujvU8b",
+            .url = "git+https://github.com/hrgdavor/socutil#v0.6.0",
+            .hash = "socutil-0.6.0-RiGt6UP-CgDS7wy1wDUhNMNXcPY4ZP_9me8llnUOfWlu",
         },
     },
     .paths = .{""},
