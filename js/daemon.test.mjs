@@ -465,6 +465,31 @@ describe('frames', () => {
   });
 });
 
+describe('START_BATCH compatibility', () => {
+  test('accepts the older 16-byte START_BATCH as well as the 24-byte one', async () => {
+    const shortStart = Buffer.alloc(16);
+    shortStart.writeBigUInt64LE(1n, 0);
+    shortStart.writeBigUInt64LE(0n, 8);
+    const daemon = await fakeDaemon({
+      generation: 1n,
+      onSubscribe(socket) {
+        socket.write(frame(KIND.START_BATCH, shortStart));
+        socket.write(frame(KIND.CHANGE_ENTRY, entryBytes('a.md', CHANGE_ADDED | 0x02)));
+        socket.write(frame(KIND.END_BATCH, endBatch(1, 1, 0, 0)));
+      },
+    });
+
+    try {
+      const result = await replayNames(daemon.path, { timeoutMs: 5000 });
+      assert.deepEqual([...result.names.keys()], ['a.md'],
+        'a daemon that predates started_ns must still be readable');
+      assert.equal(result.head, 1n);
+    } finally {
+      await daemon.close();
+    }
+  });
+});
+
 describe('replayNames', () => {
   test('collects additions, changes and deletions across replay batches', async () => {
     const daemon = await fakeDaemon({

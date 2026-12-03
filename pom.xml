@@ -6,7 +6,7 @@
 
     <groupId>hr.hrg</groupId>
     <artifactId>fs-meta</artifactId>
-    <version>0.3.15</version>
+    <version>0.3.16</version>
     <packaging>jar</packaging>
 
     <name>fs-meta</name>
