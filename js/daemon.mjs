@@ -776,7 +776,7 @@ export class StageClient {
       case KIND.PONG:
         return;
       case KIND.START_BATCH:
-        if (payload.length !== 16) throw new Error('daemon sent a short START_BATCH');
+        // 24 bytes since the daemon added \started_ns\; 16 is the older form and still readable.\n        if (payload.length !== 16 && payload.length !== 24) {\n          throw new Error('daemon sent a short START_BATCH (' + payload.length + ' bytes)');\n        }
         this.currentBatch = { generation: payload.readBigUInt64LE(0), parent: payload.readBigUInt64LE(8) };
         this.#emit({ type: 'batch_start', ...this.currentBatch });
         return;
