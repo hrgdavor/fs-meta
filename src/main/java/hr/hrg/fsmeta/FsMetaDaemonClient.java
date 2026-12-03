@@ -274,7 +274,11 @@ public final class FsMetaDaemonClient implements AutoCloseable {
                     // A reply to a keepalive; not an application event.
                 }
                 case KIND_START_BATCH -> {
-                    if (frame.payload.length != 16) throw new IOException("fs-meta: short START_BATCH");
+                    // 24 bytes since the daemon added `started_ns`; 16 is the older form and still readable,
+                    // because the extra field is diagnostic only.
+                    if (frame.payload.length != 16 && frame.payload.length != 24) {
+                        throw new IOException("fs-meta: short START_BATCH (" + frame.payload.length + " bytes)");
+                    }
                     ByteBuffer payload = littleEndian(frame.payload);
                     return new BatchStart(payload.getLong(), payload.getLong());
                 }
@@ -436,6 +440,13 @@ public final class FsMetaDaemonClient implements AutoCloseable {
         writeFrame(channel, 0x15, payload.array());
     }
 
+    /**
+     * Sends a keepalive (`PING`); the daemon answers `PONG` and records the frame as proof this client is still
+     * there. A quiet subscriber is otherwise indistinguishable from one whose peer is gone.
+     */
+    public void ping() throws IOException {
+        writeFrame(channel, KIND_PING, new byte[0]);
+    }
     @Override
     public void close() throws IOException {
         channel.close();
