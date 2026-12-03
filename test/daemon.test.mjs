@@ -33,6 +33,7 @@ const KIND = {
   PONG: 0x08,
   STATE: 0x09,
   GIT_EVENT: 0x0a,
+  CLIENT_INFO: 0x16,
 };
 const CHANGE_MASK = 0x20 | 0x40 | 0x80;
 const ENTRY_SIZE = 64;
@@ -196,7 +197,7 @@ function helloFrame() {
   const bytes = Buffer.alloc(8 + 24);
   bytes.writeUInt16LE(KIND.HELLO, 0);
   bytes.writeUInt32LE(24, 4);
-  bytes.writeUInt16LE(0x0107, 8); // protocol: major 1, minor 7 (STATE, GIT_EVENT, barrier, stage batch, replay cursor, app batches, app identities)
+  bytes.writeUInt16LE(0x0108, 8); // protocol: major 1, minor 8 (adds CLIENT_INFO to 0x0107's frames)
   bytes.writeUInt16LE(ENTRY_SIZE, 10);
   bytes.writeUInt8(0, 12); // hash_algorithm 0 = wyhash64
   bytes.writeUInt8(1, 13); // role 1 = client
@@ -211,6 +212,48 @@ function subscribeFrame(fromBatch) {
   bytes.writeUInt16LE(KIND.SUBSCRIBE, 0);
   bytes.writeUInt32LE(8, 4);
   bytes.writeBigUInt64LE(BigInt(fromBatch), 8);
+  return bytes;
+}
+
+/** The extended `SUBSCRIBE`: `from_batch`, include patterns, exclude patterns (FORMAT.socket.md § filter patterns). */
+function subscribeFilterFrame(fromBatch, { include = [], exclude = [] } = {}) {
+  const parts = [];
+  const head = Buffer.alloc(10);
+  head.writeBigUInt64LE(BigInt(fromBatch), 0);
+  head.writeUInt16LE(include.length, 8);
+  parts.push(head);
+  for (const pattern of include) parts.push(lengthPrefixed(pattern));
+  const excludeCount = Buffer.alloc(2);
+  excludeCount.writeUInt16LE(exclude.length, 0);
+  parts.push(excludeCount);
+  for (const pattern of exclude) parts.push(lengthPrefixed(pattern));
+  const payload = Buffer.concat(parts);
+  const prefix = Buffer.alloc(8);
+  prefix.writeUInt16LE(KIND.SUBSCRIBE, 0);
+  prefix.writeUInt32LE(payload.length, 4);
+  return Buffer.concat([prefix, payload]);
+}
+
+function lengthPrefixed(text) {
+  const bytes = Buffer.from(text, 'utf8');
+  const length = Buffer.alloc(2);
+  length.writeUInt16LE(bytes.length, 0);
+  return Buffer.concat([length, bytes]);
+}
+
+/** `CLIENT_INFO`: `u32 pid`, `u16 name_len`, name, `u16 version_len`, version (FORMAT.socket.md § CLIENT_INFO). */
+function clientInfoFrame({ pid = 0, name, version = '' }) {
+  const nameBytes = Buffer.from(name, 'utf8');
+  const versionBytes = Buffer.from(version, 'utf8');
+  const payloadSize = 6 + nameBytes.length + 2 + versionBytes.length;
+  const bytes = Buffer.alloc(8 + payloadSize);
+  bytes.writeUInt16LE(KIND.CLIENT_INFO, 0);
+  bytes.writeUInt32LE(payloadSize, 4);
+  bytes.writeUInt32LE(pid, 8);
+  bytes.writeUInt16LE(nameBytes.length, 12);
+  nameBytes.copy(bytes, 14);
+  bytes.writeUInt16LE(versionBytes.length, 14 + nameBytes.length);
+  versionBytes.copy(bytes, 16 + nameBytes.length);
   return bytes;
 }
 
@@ -297,7 +340,7 @@ class Peer {
 }
 
 /** Connect to a root's socket, greeting and subscribing immediately (the simultaneous handshake). */
-async function connect(socketPath, fromBatch = 0, { subscribe = true, timeoutMs = 10000 } = {}) {
+async function connect(socketPath, fromBatch = 0, { subscribe = true, clientInfo = null, filter = null, timeoutMs = 10000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
   while (Date.now() < deadline) {
@@ -336,7 +379,12 @@ async function connect(socketPath, fromBatch = 0, { subscribe = true, timeoutMs 
               }
               settled = true;
               peer.send(helloFrame());
-              if (subscribe) peer.send(subscribeFrame(fromBatch));
+              // The identity goes between the greeting and the subscription, which is where the daemon reads it
+              // before the replay (FORMAT.socket.md § CLIENT_INFO).
+              if (clientInfo) peer.send(clientInfoFrame(clientInfo));
+              if (subscribe) {
+                peer.send(filter ? subscribeFilterFrame(fromBatch, filter) : subscribeFrame(fromBatch));
+              }
               resolve(peer);
             })
             .catch((error) => {
@@ -357,7 +405,7 @@ function expectHello(frame) {
   expect(frame.kind).toBe(KIND.HELLO);
   expect(frame.flags).toBe(0);
   expect(frame.length).toBe(24);
-  expect(frame.payload.readUInt16LE(0)).toBe(0x0107);
+  expect(frame.payload.readUInt16LE(0)).toBe(0x0108);
   expect(frame.payload.readUInt16LE(2)).toBe(ENTRY_SIZE);
   expect(frame.payload.readUInt8(5)).toBe(0); // role = server
 }
@@ -712,6 +760,156 @@ describe('the daemon, over its control socket and its per-root sockets', () => {
         cliOk(m, 'root', 'set', alwaysId, 'idle', '0');
         expect(rootById(m, alwaysId).idle_timeout_ms).toBe(0);
         expect(cliOk(m, 'root', 'status', alwaysId).out).toContain('idle never');
+      } catch (error) {
+        throw new Error(`${error.message}\ndaemon output:\n${daemon.output.text}`);
+      } finally {
+        await stopDaemon(daemon);
+      }
+    },
+    60000,
+  );
+
+  unixTest(
+    'an attached client that is not listening is visible, and only a listener blocks a sleep',
+    async () => {
+      const m = machine();
+      writeFileSync(join(m.root, 'a.txt'), 'one\n');
+      const daemon = startDaemon(m);
+      try {
+        await waitForDaemon(m);
+        const id = addRoot(m, m.root, '--idle', '300ms');
+        const socket = join(m.runtime, 'roots', `${id}.sock`);
+
+        // A listener first, so the root reaches `watching`: the idle deadline is what the next step measures.
+        const first = await connect(socket);
+        expectHello(await first.frame());
+        expect(parseState(await first.frame()).state).toBe('waking');
+        const batch = await readBatch(first);
+        expect(batch.entries.map((entry) => entry.name)).toEqual(['a.txt']);
+        await readUntilState(first, (state) => state.state === 'watching');
+        first.end();
+        await first.waitClosed();
+
+        // A socket that greets and never subscribes: attached to the root, not listening for changes. It must not
+        // keep the root awake, and it must not stop it either — the old shape held the root's lock across this read,
+        // so `roots list` reported the root as busy for as long as the client stayed quiet.
+        const quiet = await connect(socket, 0, { subscribe: false });
+        const attached = await eventually(
+          async () => {
+            const root = rootById(m, id);
+            return root && root.connections === 1 && root.clients === 0 ? root : null;
+          },
+          'the handshake-only connection was never reported',
+        );
+        expect(attached.clients).toBe(0);
+
+        // And it must not hold the root's lock either: the greeting and the `SUBSCRIBE` read happen outside it, so
+        // a peer that never speaks costs a task, not the root. The listing answers about this root in full.
+        const listing = JSON.parse(cliOk(m, 'roots', 'list', '--json').out);
+        expect(listing.partial).toBe(false);
+        expect(listing.roots.find((root) => root.id === id).available).toBe(true);
+
+        // A bare connection is not a reason to watch: the idle rule still sleeps the root, and the reporting says
+        // exactly that — one connection, no listener, and the idle reason rather than a control one.
+        const asleep = await eventually(
+          async () => {
+            const root = rootById(m, id);
+            return root && root.state === 'asleep' && root.connections === 1 ? root : null;
+          },
+          'the root did not sleep with only a non-listening connection attached',
+        );
+        expect(asleep.clients).toBe(0);
+        expect(asleep.reason).toBe('idle');
+
+        // The listening client wakes it, and is counted apart from the bare connection. It says what it is and what
+        // it wants (`CLIENT_INFO` before `SUBSCRIBE`, plus an include pattern), which is what `root status` shows.
+        const listener = await connect(socket, 0, {
+          clientInfo: { pid: 4242, name: 'jcodebuddy-watch', version: '0.4.2' },
+          filter: { include: ['*.txt'] },
+        });
+        expectHello(await listener.frame());
+        expect(parseState(await listener.frame()).state).toBe('waking');
+        // Nothing changed while it slept, so the wake publishes no batch: the transition itself is the answer.
+        await readUntilState(listener, (state) => state.state === 'watching');
+        await eventually(
+          async () => rootById(m, id).clients === 1,
+          'the listener was never counted as a client',
+        );
+
+        // The two counts are distinct in the listing, and only there when they differ.
+        const listed = rootById(m, id);
+        expect(listed.clients).toBe(1);
+        expect(listed.connections).toBe(2);
+        expect(cliOk(m, 'roots', 'list').out).toContain('1 client(s), 2 conn');
+
+        // `root status` names each connection: who is listening and who is merely attached.
+        const statusText = cliOk(m, 'root', 'status', id).out;
+        expect(statusText).toContain('1 client(s) listening, 2 connection(s)');
+        expect(statusText).toContain('listening, stage 0');
+        expect(statusText).toContain('attached, no SUBSCRIBE');
+        const status = JSON.parse(cliOk(m, 'root', 'status', id, '--json').out).root;
+        expect(status.clients).toBe(1);
+        expect(status.connections).toBe(2);
+        // A root added without `--keep-batches` gets the documented window (FORMAT.md § 17.6, FORMAT.daemon.md § 3a):
+        // 128 generations, still bounded by the byte ceiling.
+        expect(status.retention.max_batches).toBe(128);
+        expect(status.retention.max_bytes).toBe(64 * 1024 * 1024);
+        expect(status.client_connections.length).toBe(2);
+        // Oldest first, and `listening` is the flag the whole page turns on.
+        expect(status.client_connections[0].listening).toBe(false);
+        expect(status.client_connections[1].listening).toBe(true);
+        // The quiet connection never sent a frame after its `HELLO`: `-1` means "no frame yet", not "0 ms ago".
+        expect(status.client_connections[0].last_frame_for_ms).toBe(-1);
+        expect(status.client_connections[0].frames).toBe(0);
+        expect(status.client_connections[1].frames).toBeGreaterThanOrEqual(1);
+        expect(status.client_connections[1].last_frame_for_ms).toBeGreaterThanOrEqual(0);
+
+        // `CLIENT_INFO` before the subscription: the daemon records what the client calls itself, and the filter it
+        // asked for. The quiet connection sent neither, so its fields stay empty rather than borrowing the other's.
+        const named = status.client_connections[1];
+        expect(named.client_name).toBe('jcodebuddy-watch');
+        expect(named.client_version).toBe('0.4.2');
+        expect(named.client_pid).toBe(4242);
+        expect(named.filter_include).toBe('*.txt');
+        expect(named.filter_include_count).toBe(1);
+        expect(named.filter_exclude).toBe('');
+        expect(status.client_connections[0].client_name).toBe('');
+        expect(status.client_connections[0].client_pid).toBe(0);
+
+        // The kernel's own view: Windows AF_UNIX has no peer query at all, so every field is `-1` there; a POSIX
+        // host must report at least the uid, and Linux also the pid.
+        if (process.platform === 'win32') {
+          expect(named.peer_uid).toBe(-1);
+          expect(named.peer_gid).toBe(-1);
+          expect(named.peer_pid).toBe(-1);
+        } else {
+          expect(named.peer_uid).toBeGreaterThanOrEqual(0);
+          expect(named.peer_gid).toBeGreaterThanOrEqual(0);
+        }
+
+        // The text output puts the identity, the filter and the peer on a second line under the connection.
+        expect(statusText).toContain('jcodebuddy-watch 0.4.2 (pid 4242)');
+        expect(statusText).toContain('filter include *.txt');
+
+        // A listening client is a refusal, not an override: the stream it is waiting on is not stopped silently.
+        const refused = cli(m, 'root', 'sleep', id);
+        expect(refused.code).toBe(4);
+        expect(refused.text).toContain('listening client(s)');
+        expect(refused.text).toContain('--force');
+        expect(rootById(m, id).state).not.toBe('asleep');
+        expect(rootById(m, id).clients).toBe(1);
+
+        // `--force` is how a caller says it means it. The client stays connected and is told, batched or not.
+        cliOk(m, 'root', 'sleep', id, '--force');
+        const forced = rootById(m, id);
+        expect(forced.state).toBe('asleep');
+        expect(forced.reason).toBe('control');
+        expect(forced.clients).toBe(1);
+
+        listener.end();
+        await listener.waitClosed();
+        quiet.end();
+        await quiet.waitClosed();
       } catch (error) {
         throw new Error(`${error.message}\ndaemon output:\n${daemon.output.text}`);
       } finally {
@@ -1242,7 +1440,10 @@ describe('the daemon, over its control socket and its per-root sockets', () => {
         await readUntilState(quietPeer, (state) => state.state === 'watching');
 
         // A client that subscribes to the stuck root and then stops reading: it blocks its event loop, so the
-        // kernel buffer fills and the daemon's write into it blocks — that root's pass is now stuck.
+        // kernel buffer fills and the daemon's write into it blocks — that root's pass is now stuck. The busy loop
+        // must start **after** the connect event, so the handshake and the `SUBSCRIBE` complete first: a socket that
+        // merely stays silent is not a stuck write, and it must not be one (the daemon does not hold a root's lock
+        // while it waits for a peer to speak, so a silent peer costs a task and nothing else).
         const stuckScript = `
           const { connect } = require('node:net');
           const socket = connect(process.argv[1]);
@@ -1251,9 +1452,11 @@ describe('the daemon, over its control socket and its per-root sockets', () => {
           hello.writeUInt16LE(64, 10); hello.writeUInt8(1, 13); hello.writeBigUInt64LE(1n << 20n, 24);
           const subscribe = Buffer.alloc(16);
           subscribe.writeUInt16LE(0x06, 0); subscribe.writeUInt32LE(8, 4);
-          socket.on('connect', () => { socket.write(hello); socket.write(subscribe); });
-          const until = Date.now() + 15000;
-          while (Date.now() < until) {}
+          socket.on('connect', () => {
+            socket.write(hello); socket.write(subscribe);
+            const until = Date.now() + 15000;
+            while (Date.now() < until) {}
+          });
         `;
         const stuckClient = Bun.spawn(
           [process.execPath, '-e', stuckScript, join(m.runtime, 'roots', `${stuckId}.sock`)],

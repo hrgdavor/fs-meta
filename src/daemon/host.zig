@@ -461,7 +461,7 @@ pub const Host = struct {
                 for (self.roots.items) |runtime| {
                     if (runtime.snapshot(control.Budget.roots)) |snapshot| {
                         var out: std.Io.Writer.Allocating = .init(self.allocator);
-                        writeSnapshot(&out.writer, snapshot) catch {
+                        writeSnapshot(&out.writer, snapshot, .{}) catch {
                             out.deinit();
                             continue;
                         };
@@ -511,13 +511,36 @@ pub const Host = struct {
                         };
                         try control.beginOk(writer);
                         try writer.writeAll(",\"root\":");
-                        try writeSnapshot(writer, snapshot);
+                        try writeSnapshot(writer, snapshot, .{ .connections = true });
                         try control.finish(writer);
                     },
                     .root_sleep => {
-                        self.roots.items[index].sleepNow(now, budget) catch {
-                            try refuseBusy(writer, self.arena, target);
-                            return;
+                        // A listening client is not overridden silently: a root with subscribers is watching because
+                        // somebody is waiting for its changes, so the answer is exit 4 and a count, and `--force` is
+                        // how a caller says it means it (`FORMAT.daemon.md` § 2, § 4). The count is read first so the
+                        // refusal can name it; `sleepNow` refuses again under the lock, because a client may arrive
+                        // between the two reads.
+                        if (!request.force) {
+                            const current = self.roots.items[index].snapshot(control.Budget.root_status) catch {
+                                try refuseBusy(writer, self.arena, target);
+                                return;
+                            };
+                            if (current.clients > 0) {
+                                const message = try std.fmt.allocPrint(self.arena, "{s} has {d} listening client(s); they keep the root awake (use --force to sleep it anyway)", .{ current.root, current.clients });
+                                try refuse(writer, control.Exit.refused, message);
+                                return;
+                            }
+                        }
+                        self.roots.items[index].sleepNow(now, budget, request.force) catch |err| switch (err) {
+                            error.Listening => {
+                                const message = try std.fmt.allocPrint(self.arena, "{s} has listening clients; use --force", .{target});
+                                try refuse(writer, control.Exit.refused, message);
+                                return;
+                            },
+                            error.Busy => {
+                                try refuseBusy(writer, self.arena, target);
+                                return;
+                            },
                         };
                         const snapshot = self.roots.items[index].snapshot(control.Budget.mutation) catch {
                             try refuseBusy(writer, self.arena, target);
@@ -525,7 +548,7 @@ pub const Host = struct {
                         };
                         try control.beginOk(writer);
                         try writer.writeAll(",\"root\":");
-                        try writeSnapshot(writer, snapshot);
+                        try writeSnapshot(writer, snapshot, .{});
                         try control.finish(writer);
                     },
                     .root_wake => {
@@ -545,7 +568,7 @@ pub const Host = struct {
                         };
                         try control.beginOk(writer);
                         try writer.writeAll(",\"root\":");
-                        try writeSnapshot(writer, snapshot);
+                        try writeSnapshot(writer, snapshot, .{});
                         try control.finish(writer);
                     },
                     .root_set => try self.setRootLocked(index, request, now, writer),
@@ -779,7 +802,7 @@ pub const Host = struct {
         // The reply says the intent was acknowledged, so a script can tell an explicit nested add from a silent one.
         if (request.nested) try control.stringField(writer, "nested", "acknowledged");
         try writer.writeAll(",\"root\":");
-        try writeSnapshot(writer, snapshot);
+        try writeSnapshot(writer, snapshot, .{});
         try control.finish(writer);
     }
 
@@ -1068,7 +1091,7 @@ pub const Host = struct {
         };
         try control.beginOk(writer);
         try writer.writeAll(",\"root\":");
-        try writeSnapshot(writer, snapshot);
+        try writeSnapshot(writer, snapshot, .{});
         try control.finish(writer);
     }
 
@@ -1293,6 +1316,17 @@ fn refuseBusy(writer: *std.Io.Writer, allocator: std.mem.Allocator, id_or_path: 
     try refuse(writer, control.Exit.refused, message);
 }
 
+/// What a root object includes beyond the counts.
+///
+/// `connections` is opt-in because the two sides have different jobs: `roots list` is a picture of a machine — one
+/// summary object per root — while the per-connection rows are exactly what `root status` is for. The **counts**
+/// (`clients`, `connections`) are always present, so a listing can already say that a client is attached and not
+/// listening.
+pub const SnapshotOptions = struct {
+    /// Write `client_connections`: one object per live connection, capped at `root_mod.max_connection_reports`.
+    connections: bool = false,
+};
+
 /// One root as JSON. The field names are the ones `FORMAT.daemon.md` documents and the CLI reads.
 ///
 /// `available` is always present, so a caller never has to infer it from a missing field: a full object says
@@ -1300,14 +1334,18 @@ fn refuseBusy(writer: *std.Io.Writer, allocator: std.mem.Allocator, id_or_path: 
 ///
 /// The first member is written without the leading comma the `field` helpers emit: an object that begins
 /// `{,"id"` is not JSON, and a CLI would refuse the whole reply.
-pub fn writeSnapshot(writer: *std.Io.Writer, snapshot: root_mod.Snapshot) !void {
+pub fn writeSnapshot(writer: *std.Io.Writer, snapshot: root_mod.Snapshot, options: SnapshotOptions) !void {
     try writer.writeAll("{\"available\":true,\"id\":");
     try control.writeString(writer, snapshot.id);
     try control.stringField(writer, "root", snapshot.root);
     try control.stringField(writer, "mode", snapshot.mode.name());
     try control.stringField(writer, "state", snapshot.phase.name());
     try control.stringField(writer, "reason", snapshot.reason.name());
+    // `clients` is the number that keeps an `auto` root awake: the subscribers that are *listening*. `connections`
+    // is every live connection on the socket, so `connections > clients` is a client attached but not listening —
+    // the one state a single count could not describe (§ 2, "a client is connected, and nothing is listening").
     try control.intField(writer, "clients", snapshot.clients);
+    try control.intField(writer, "connections", snapshot.connections);
     try control.intField(writer, "idle_timeout_ms", snapshot.idle_timeout_ms);
     // The root's scheduler tick: how often its own task checks timers and its event burst. A tuning value, reported
     // so an operator can see the effective setting rather than reading `roots.json` and guessing at a clamp.
@@ -1382,6 +1420,51 @@ pub fn writeSnapshot(writer: *std.Io.Writer, snapshot: root_mod.Snapshot) !void 
     try control.intField(writer, "last_pass_batch_bytes", snapshot.last_pass_batch_bytes);
     try control.stringField(writer, "last_error", snapshot.last_error);
     try control.stringField(writer, "created_at", snapshot.created_at);
+    // The per-connection rows, oldest first. `listening` is the field the whole page turns on: a connection with
+    // `listening: false` is attached to the root and receives no batches. It is capped, so `connections` (always
+    // exact) stays the count and this is the detail.
+    if (options.connections) {
+        try writer.writeAll(",\"client_connections\":[");
+        for (snapshot.connection_reports[0..snapshot.connection_reports_len], 0..) |report, index| {
+            if (index > 0) try writer.writeByte(',');
+            try writer.writeAll("{\"listening\":");
+            try writer.writeAll(if (report.listening) "true" else "false");
+            try writer.writeAll(",\"builder\":");
+            try writer.writeAll(if (report.builder) "true" else "false");
+            try control.intField(writer, "stage", report.stage);
+            try control.intField(writer, "from_batch", report.from_batch);
+            try control.intField(writer, "connected_for_ms", report.connected_for_ms);
+            // `-1` is not a duration: it says the client has never sent a frame on this connection.
+            try control.intField(writer, "last_frame_for_ms", report.last_frame_for_ms);
+            try control.intField(writer, "frames", report.frames);
+            // What the client calls itself (`CLIENT_INFO`, protocol `0x0108`). Empty for an older client or one that
+            // chose not to say; the daemon never trusts it and never makes a decision from it.
+            try writer.writeAll(",\"client_name\":");
+            try control.writeString(writer, report.client.name[0..report.client.name_len]);
+            try writer.writeAll(",\"client_version\":");
+            try control.writeString(writer, report.client.version[0..report.client.version_len]);
+            try control.intField(writer, "client_pid", report.client.pid);
+            // The kernel's view of the peer. `-1` is "this platform cannot answer", which is every field on Windows
+            // (`socket_security.zig` documents the gap); uid/gid come from `SO_PEERCRED`/`getpeereid`, and only
+            // Linux reports a pid through the same query.
+            try control.intField(writer, "peer_uid", report.peer.uid);
+            try control.intField(writer, "peer_gid", report.peer.gid);
+            try control.intField(writer, "peer_pid", report.peer.pid);
+            // The filter the subscription carries: the counts, and the first pattern of each list — clipped at
+            // `max_filter_report`, with an ellipsis when it was cut. A filter is often the clearest hint of what a
+            // client is (`include *.java`), and the count says when there is more than the one shown.
+            try control.intField(writer, "filter_include_count", report.filter_include_count);
+            try control.intField(writer, "filter_exclude_count", report.filter_exclude_count);
+            try writer.writeAll(",\"filter_include\":");
+            try control.writeString(writer, report.filter_include[0..report.filter_include_len]);
+            try writer.writeAll(",\"filter_exclude\":");
+            try control.writeString(writer, report.filter_exclude[0..report.filter_exclude_len]);
+            try control.intField(writer, "app_batches", report.app_batches);
+            try control.intField(writer, "done_through", report.done_through);
+            try writer.writeByte('}');
+        }
+        try writer.writeByte(']');
+    }
     try writer.writeByte('}');
 }
 
@@ -1427,16 +1510,19 @@ fn parseFlagEnv(value: ?[]const u8) ?bool {
 const testing = std.testing;
 
 fn sampleSnapshot() root_mod.Snapshot {
-    return .{
+    var snapshot: root_mod.Snapshot = .{
         .id = "a1b2c3d4",
         .root = "/home/u/app",
         .mode = .auto,
         .phase = .asleep,
         .reason = .idle,
         .clients = 0,
+        // One client attached but not listening: `clients` is 0 and `connections` is 1, which is the state the pair
+        // exists to describe.
+        .connections = 1,
         .idle_timeout_ms = 300_000,
         .tick_ms = 50,
-        .retention = .{ .max_batches = 32, .max_bytes = 64 * 1024 * 1024 },
+        .retention = .{ .max_batches = 128, .max_bytes = 64 * 1024 * 1024 },
         .on_remove = .keep,
         .on_worktree = .ignore,
         .socket = "/run/user/1000/fsmeta/roots/a1b2c3d4.sock",
@@ -1471,6 +1557,9 @@ fn sampleSnapshot() root_mod.Snapshot {
         .last_error = "",
         .created_at = "2026-10-26T06:50:00Z",
     };
+    snapshot.connection_reports[0] = .{ .connected_for_ms = 4_000 };
+    snapshot.connection_reports_len = 1;
+    return snapshot;
 }
 
 test "a snapshot reply is valid JSON with the documented field names" {
@@ -1478,7 +1567,7 @@ test "a snapshot reply is valid JSON with the documented field names" {
     defer out.deinit();
     try control.beginOk(&out.writer);
     try out.writer.writeAll(",\"root\":");
-    try writeSnapshot(&out.writer, sampleSnapshot());
+    try writeSnapshot(&out.writer, sampleSnapshot(), .{});
     try control.finish(&out.writer);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
@@ -1491,6 +1580,11 @@ test "a snapshot reply is valid JSON with the documented field names" {
     try testing.expectEqualStrings("auto", root.get("mode").?.string);
     try testing.expectEqualStrings("idle", root.get("reason").?.string);
     try testing.expectEqual(@as(i64, 0), root.get("clients").?.integer);
+    // The two counts are always present, and they are what tells "nobody attached" from "a client attached but not
+    // listening": here one connection and no listener.
+    try testing.expectEqual(@as(i64, 1), root.get("connections").?.integer);
+    // The per-connection rows are `root status`'s job, not the listing's (§ 4b: a listing is one object per root).
+    try testing.expect(root.get("client_connections") == null);
     try testing.expectEqual(@as(i64, 12), root.get("head_batch").?.integer);
     // A timestamp and a duration, both present: the CLI and a test can tell "when" from "how long".
     try testing.expectEqual(@as(i64, 1_700_000_000_000), root.get("last_pass_ms").?.integer);
@@ -1502,7 +1596,7 @@ test "a snapshot reply is valid JSON with the documented field names" {
     // The scheduler tick is a per-root tuning field, present in every root object (both `roots list --json` and
     // `root status --json` use this writer), so a caller never has to read `roots.json` for it.
     try testing.expectEqual(@as(i64, 50), root.get("tick_ms").?.integer);
-    try testing.expectEqual(@as(i64, 32), root.get("retention").?.object.get("max_batches").?.integer);
+    try testing.expectEqual(@as(i64, 128), root.get("retention").?.object.get("max_batches").?.integer);
     try testing.expectEqualStrings("keep", root.get("on_remove").?.string);
     // Stage barrier/counters are part of the same status object (`FORMAT.daemon.md` § 8b).
     try testing.expectEqual(@as(i64, 3), root.get("stage_batches").?.integer);
@@ -1522,17 +1616,41 @@ test "a snapshot reply is valid JSON with the documented field names" {
     try testing.expect(std.mem.endsWith(u8, out.written(), "\n"));
 }
 
+test "root status writes the per-connection rows and the listing does not" {
+    // `root.status` is the only caller that asks for them: an operator reading one root wants to know whether each
+    // attached client is listening, which a count alone cannot say.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try control.beginOk(&out.writer);
+    try out.writer.writeAll(",\"root\":");
+    try writeSnapshot(&out.writer, sampleSnapshot(), .{ .connections = true });
+    try control.finish(&out.writer);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object.get("root").?.object;
+    const rows = root.get("client_connections").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    const row = rows[0].object;
+    try testing.expectEqual(false, row.get("listening").?.bool);
+    try testing.expectEqual(false, row.get("builder").?.bool);
+    try testing.expectEqual(@as(i64, 4_000), row.get("connected_for_ms").?.integer);
+    // `-1` says the client has never sent a frame, which is not the same as "0 ms ago".
+    try testing.expectEqual(@as(i64, -1), row.get("last_frame_for_ms").?.integer);
+    try testing.expectEqual(@as(i64, 0), row.get("frames").?.integer);
+}
+
 test "a roots reply is a JSON array of the same objects" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try control.beginOk(&out.writer);
     try out.writer.writeAll(",\"roots\":[");
-    try writeSnapshot(&out.writer, sampleSnapshot());
+    try writeSnapshot(&out.writer, sampleSnapshot(), .{});
     var second = sampleSnapshot();
     second.id = "deadbeef";
     second.root = "/home/u/lib";
     try out.writer.writeByte(',');
-    try writeSnapshot(&out.writer, second);
+    try writeSnapshot(&out.writer, second, .{});
     try out.writer.writeByte(']');
     try control.finish(&out.writer);
 
@@ -1597,7 +1715,7 @@ test "an unavailable root is named, carries no state, and makes the listing part
     try out.writer.writeAll(",\"roots\":[");
     try writeUnavailable(&out.writer, "a1b2c3d4", "/home/u/app");
     try out.writer.writeByte(',');
-    try writeSnapshot(&out.writer, sampleSnapshot());
+    try writeSnapshot(&out.writer, sampleSnapshot(), .{});
     try out.writer.writeByte(']');
     try control.finish(&out.writer);
 

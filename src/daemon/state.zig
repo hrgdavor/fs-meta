@@ -229,6 +229,10 @@ pub const Machine = struct {
     }
 
     /// A control sleep: forced even in `always` mode. Batches and the socket stay; only the watcher goes.
+    ///
+    /// This is the mechanical transition and nothing more: whether a root *may* be slept while clients are listening
+    /// is the caller's policy, and `RootRuntime.sleepNow` refuses that without an explicit `force`
+    /// (`FORMAT.daemon.md` § 2), so the stream a client is waiting on is never stopped silently.
     pub fn sleep(self: *Machine, now_ms: i64) Action {
         self.last_activity_ms = now_ms;
         return switch (self.phase) {
@@ -243,6 +247,11 @@ pub const Machine = struct {
 
     /// The idle rule, evaluated whenever the owner wakes up. Only `auto` sleeps, and only with no clients:
     /// `always` ignores subscribers, `watching` with a client is exactly what a subscriber asked for.
+    ///
+    /// `clients` counts **listening** subscribers. A connection that is merely open — a client that has not sent its
+    /// `SUBSCRIBE` yet, or whose subscription the daemon dropped after a failed write — is not in this number and is
+    /// not a reason to watch: it wakes the root when it subscribes. `root status` reports both counts so that case is
+    /// visible rather than inferred.
     pub fn tick(self: *Machine, now_ms: i64) Action {
         if (self.phase != .watching) return .none;
         if (self.mode != .auto) return .none;

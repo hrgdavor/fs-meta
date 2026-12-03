@@ -259,6 +259,7 @@ import { StageClient } from './fs-meta/js/daemon.mjs';
 
 const client = await StageClient.connect('/run/fsmeta/root.sock', {
   stage: 1, builder: true, fromBatch: 5n, fromStageBatch: 2n,
+  client: { name: 'my-compiler', version: '0.4.2' },   // what `fsmeta root status` shows
 });
 for await (const event of client.events) {
   if (event.type === 'stage_change') console.log(event.name, event.flags);
@@ -267,8 +268,15 @@ for await (const event of client.events) {
 ```
 
 `StageClient.connect` uses `SUBSCRIBE_V3`; pass `fromStageBatch: null` to use `SUBSCRIBE_V2`. The Java client has
-the same pair as `connect(...)` and `connectV2(...)`. `subscribeV2Payload`/`subscribeV3Payload` and the
-`STAGE_*` payload parsers are exported for clients that bring their own socket loop.
+the same pair as `connect(...)` and `connectV2(...)`, plus overloads taking a
+`FsMetaDaemonClient.ClientIdentity` (default `fsmeta-java` and this process's pid). `subscribeV2Payload`/
+`subscribeV3Payload` and the `STAGE_*` payload parsers are exported for clients that bring their own socket loop.
+
+The `client` identity is the optional `CLIENT_INFO` frame (`FORMAT.socket.md` § CLIENT_INFO): a name, a version and a
+pid, sent once after the greeting so `fsmeta root status` can say *which* program is attached. It is a label, not a
+credential, and a client that sends none is reported as anonymous. It goes out only to a daemon that announces
+protocol `0x0108` or newer, so an older daemon is not sent a frame kind it would refuse.
+
 
 ```js
 // A compiler that consumes stage 0 and publishes its class output as stage 1, one batch per source file

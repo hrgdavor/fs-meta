@@ -135,13 +135,20 @@ Each root is in exactly one phase. `off`, `asleep` and `watching` are stable; `w
 
 - **A subscriber is the reason to watch, not the reason to exist.** A root with no clients keeps its socket *and*
   its last published generation, so a returning client gets a diff instead of a cold start.
+- **A listening client is never slept, and a forced sleep says so.** `clients` counts **listening** subscribers: a
+  subscribed consumer is the reason the root is awake, so the idle rule cannot sleep it and `fsmeta root sleep`
+  refuses with `code = 4` naming the count unless `--force` is given. A connection that has not sent its `SUBSCRIBE`
+  is **attached, not listening** — it is reported (`connections`) but it is not a reason to watch, and the idle rule
+  still sleeps the root. That pair of numbers is what `roots list` and `root status` print (§ 4b).
+- **`root sleep` still affects `always`, but only with `--force`.** Without it the request is refused while any client
+  is listening; with it the watcher goes, the root waits for a control `wake` or a new subscriber, and it is a hard
+  stop rather than a hint (`--force` is the same escape hatch `root remove` uses).
 - **`off` means never *watch*, not never *serve*.** The socket stays bound and answers a `SUBSCRIBE` with one scan,
   so a client sees the tree as it is now. A control `wake` is refused (`code = 4`, "mode is off") rather than
   silently ignored.
-- **Idle sleeps only `auto`, and only with no clients.** `mode = always` ignores subscribers: it watches whether or
-  not anybody is listening. `idle_timeout_ms = 0` means "never sleep" and is a setting, not a missing value.
-- **A forced sleep affects `always` too.** `fsmeta root sleep` drops the watcher whatever the mode; the root then
-  waits for a control `wake` or a subscriber. A forced sleep is a hard stop, not a hint.
+- **Idle sleeps only `auto`, and only with no listening clients.** `mode = always` ignores subscribers: it watches
+  whether or not anybody is listening. `idle_timeout_ms = 0` means "never sleep" and is a setting, not a missing
+  value.
 - **A mode change does what its name says.** `→ always` starts watching at once (no client needed); `→ off` stops
   watching at once; `→ auto` from `off` goes to `asleep` and waits.
 - **A vanished root is `missing`.** It is reported, not dropped and not reaped: `fsmeta roots list` shows
@@ -160,6 +167,12 @@ Each root is in exactly one phase. `off`, `asleep` and `watching` are stable; `w
 4. `STATE(watching)` follows the batch, the idle deadline is cleared while clients are subscribed, and the root is
    watching.
 5. A second client subscribing during `waking` is queued and served by the same scan: no second pass.
+
+**The handshake does not hold the root's lock.** The greeting and the `SUBSCRIBE` read run outside it, because the
+peer may take arbitrarily long: a client that connects and never speaks stays visible as an attached connection with
+`listening: false`, and it must not stall the root's scheduler, its passes or `roots list` while it thinks. Only the
+phase after the `SUBSCRIBE` is decoded — adopting the subscription, the archive checks, the `off` scan and the replay
+— takes the lock, and that part is bounded by this root's own work.
 
 **A gap a sleep created is not hidden.** If the wake diff needs a generation the archive no longer retains, the
 ordinary `batch-too-old` refusal applies (§ `FORMAT.socket.md`), and the client falls back to a full read. The
@@ -328,7 +341,7 @@ One document. `version`, an optional `defaults` block, and one record per root.
     "mode": "auto",
     "idle_timeout_ms": 300000,
     "tick_ms": 50,
-    "retention": { "max_batches": 32, "max_bytes": 67108864 },
+    "retention": { "max_batches": 128, "max_bytes": 67108864 },
     "on_remove": "keep",
     "worktrees": true,
     "gitwatch": true,
@@ -341,7 +354,7 @@ One document. `version`, an optional `defaults` block, and one record per root.
       "mode": "auto",
       "idle_timeout_ms": 300000,
       "tick_ms": 50,
-      "retention": { "max_batches": 32, "max_bytes": 67108864 },
+      "retention": { "max_batches": 128, "max_bytes": 67108864 },
       "on_remove": "keep",
       "worktrees": true,
       "gitwatch": true,
@@ -392,8 +405,8 @@ A root's batch archive is bounded by **two** limits, because either alone is a p
 
 | limit                   | what it prevents                                             | default |
 | ----------------------- | ------------------------------------------------------------ | ------- |
-| `retention.max_batches` | an unbounded generation count (the format's default is 32)   | 32      |
-| `retention.max_bytes`   | 32 generations of a huge tree filling the disk               | 64 MiB  |
+| `retention.max_batches` | an unbounded generation count (the format's default is 128)  | 128     |
+| `retention.max_bytes`   | 128 generations of a huge tree filling the disk              | 64 MiB  |
 
 After every publish the daemon rotates the archive oldest-first until **both** hold, in the order the format already
 requires (rename to `.trash-<id>`, then delete), so a reader never sees a half-removed generation. **A generation that
@@ -426,7 +439,7 @@ the CLI exits with (§ 6), so the two halves of one contract are one table.
 | `root.add`         | `path`; optional `mode`, `idle_timeout_ms`, `tick_ms`, `retention`, `on_remove`, `worktrees`, `gitwatch`, `on_worktree`, `worktree`, `nested` | `root`: the new root object   |
 | `root.remove`      | `root`; optional `force`                                                                           | `removed`, `root`, `history`                                             |
 | `root.set`         | `root`; at least one of `mode`, `idle_timeout_ms`, `tick_ms`, `retention`, `worktrees`, `gitwatch` | `root`                                                                   |
-| `root.sleep`       | `root`                                                                                             | `root`                                                                   |
+| `root.sleep`       | `root`; optional `force` (a root with listening clients refuses without it)                        | `root`                                                                   |
 | `root.wake`        | `root`                                                                                             | `root`                                                                   |
 | `root.status`      | `root`                                                                                             | `root`                                                                   |
 | `daemon.shutdown`  | —                                                                                                  | `message`                                                                |
@@ -527,9 +540,10 @@ is not repaired in place; the next `root add`/start reconciliation reports the f
   "state": "asleep",
   "reason": "idle",
   "clients": 0,
+  "connections": 2,
   "idle_timeout_ms": 300000,
   "tick_ms": 50,
-  "retention": { "max_batches": 32, "max_bytes": 67108864 },
+  "retention": { "max_batches": 128, "max_bytes": 67108864 },
   "on_remove": "keep",
   "socket": "/run/user/1000/fsmeta/roots/a1b2c3d4.sock",
   "served_by": "inproc",
@@ -564,6 +578,22 @@ is not repaired in place; the next `root add`/start reconciliation reports the f
 
 `state` and `reason` are the `STATE` frame's tables (`FORMAT.socket.md` § STATE); `head_batch` is the newest batch
 the root considers published; `passes`, `wakes`, `event_passes` and `safety_passes` are diagnostics, not protocol.
+
+**`clients` and `connections` are two counts, and their difference is the interesting one.** `clients` is the
+subscribers that are **listening**: the number that keeps an `auto` root awake (§ 2). `connections` is every live
+connection on the root's socket, so `connections > clients` is a client that connected and has not sent its
+`SUBSCRIBE` (or whose subscription the daemon dropped after a failed write) — attached, receiving nothing, and not a
+reason to watch. Both are always present on every root object, so a listing can say it without the per-connection
+rows. Those rows exist only in `root status`/`root.status`, under `client_connections`: oldest first, one object per
+connection, capped at `max_connection_reports` (8). Each row carries `listening`, `builder`, `stage`, `from_batch`,
+`connected_for_ms`, `last_frame_for_ms` (`-1` = the client never sent a frame), `frames`, and `done_through` (a
+builder's acknowledged generation); **what the client calls itself** from `CLIENT_INFO` (`client_name`,
+`client_version`, `client_pid`, all empty/`0` for an older client, `FORMAT.socket.md` § CLIENT_INFO); **what the
+kernel says** (`peer_uid`, `peer_gid`, `peer_pid` — `-1` where the platform cannot answer, which is every field on
+Windows); **what it subscribed for** (`filter_include`, `filter_exclude` = the first pattern of each list, clipped at
+48 bytes with an ellipsis, plus `filter_include_count`/`filter_exclude_count`); and `app_batches`, the batches it holds
+open right now. They are host state: the page is a diagnostic, never a trio field.
+
 `on_worktree` is the root's recorded discovery policy (`ignore` by default, `serve` to adopt); it is copied from
 `defaults` at add time like the two switches. `worktrees` and `gitwatch` are the root's effective switches.
 `tick_ms` is this root's **effective** scheduler tick: the record's `tick_ms` clamped to `5..1000` (§ 2c, § 3). It is
@@ -704,7 +734,7 @@ fsmeta daemon start [--base <dir>] [--foreground]   # daemonize by default; --fo
 fsmeta daemon stop                                  # asks politely, then waits for the socket to go
 fsmeta daemon status [--json]                       # pid, base, roots, uptime, both switches, overrides, notes
 fsmeta roots list [--json] [--state watching,asleep]
-fsmeta root add <path> [--mode off|always|auto] [--idle 5m] [--tick 50] [--keep-batches 32] [--max-bytes 64M]
+fsmeta root add <path> [--mode off|always|auto] [--idle 5m] [--tick 50] [--keep-batches 128] [--max-bytes 64M]
                        [--on-remove keep|delete] [--worktrees on|off] [--gitwatch on|off]
                        [--on-worktree ignore|serve] [--worktree] [--nested]
 fsmeta root remove <id|path> [--force]
@@ -714,7 +744,7 @@ fsmeta root set <id> tick <ms>                      # scheduler check interval, 
 fsmeta root set <id> keep-batches <n>
 fsmeta root set <id> worktrees on|off               # live: adoption/seed/events/removal; never the boundary rule
 fsmeta root set <id> gitwatch on|off                # live: releases/arms the metadata watch; clears the git fields
-fsmeta root sleep <id>                              # force a sleep now, always mode too
+fsmeta root sleep <id> [--force]                    # sleep now, always mode too; refused while a client is listening
 fsmeta root wake <id>                               # force a wake; refused when mode = off
 fsmeta root status <id> [--json]
 fsmeta daemon hooks install <root> [--force]        # write the git hooks; local file operation, no daemon needed
@@ -729,6 +759,34 @@ active` / `FSMETA_GITWATCH=… is active` when an environment override is in for
 roots that share a git common dir and marks a linked worktree: `worktree` is appended to its line, and the group sits
 under `repo <common dir>` (sorted adjacency; roots without a repository come last). `--json` stays the flat array and
 carries `worktree` and `common_dir` per root.
+
+**The clients column, and why it has two numbers.** A row prints `N client(s)` when every attached client is listening,
+and `N client(s), M conn` when more connections are attached than are listening:
+
+```
+a3ccda94  watching  auto    1 client(s)            idle 5m  D:\wrk\java\jcodebuddy
+1be2a47e  asleep    auto    0 client(s), 2 conn    idle 5m  D:\wrk\java\entity-ioc-playground
+```
+
+`N` is `clients` — the subscribers that keep the root awake — and `M` is `connections`, every socket attached to the
+root. `M > N` is a client that connected and has not sent its `SUBSCRIBE` (or one whose subscription the daemon had to
+drop after a failed write): it does **not** stop the idle rule, so the second line is the honest answer to "why did my
+root sleep while something was connected". `root status` then names each one (`client_connections` in `--json`):
+
+```
+  mode auto, state watching (client), 1 client(s) listening, 2 connection(s)
+  clients:
+    #1  attached, no SUBSCRIBE (not listening for changes), connected 3s, no frame yet
+    #2  listening, stage 0, from batch 41, connected 1s, last frame 1s ago
+        jcodebuddy-watch 0.4.2 (pid 1234) · peer uid 1000 gid 1000 pid 1199 · filter include *.java
+```
+
+The second line appears only when there is something to say (a name, a peer, a filter, an open batch, a builder
+position), and each part is omitted rather than printed as a zero when the platform cannot answer it.
+
+The rows are capped at 8 (`max_connection_reports`); `connections` above them stays the exact count, and the CLI says
+how many were not listed. `last_frame_for_ms = -1` in the JSON (and `no frame yet` in the text) means the client has
+never sent a frame on that connection, which is not the same as "0 ms ago".
 
 Durations: `500ms`, `30s`, `10m`, `2h`, or a bare number of milliseconds; `0` means "never". Byte budgets:
 `1024`, `64K`, `64M`, `2G`.
@@ -791,7 +849,7 @@ this git), because coalescing is per `(kind, phase)` **per pass** and the hook p
 | `1`  | a usage error, a failure the daemon reported without a table entry, or `exclude` on a path that is not a repository |
 | `2`  | no such root — or `root add` of a directory that does not exist                      |
 | `3`  | the daemon is not running (no `daemon.json`, no live lock, or nothing answering)     |
-| `4`  | refused by policy: `wake` on `off`, `remove` with live subscribers, a duplicate `add`, a second daemon on one base, `--worktree` on a path that is not one, and every `hooks install` refusal of § 6a |
+| `4`  | refused by policy: `wake` on `off`, `remove` or `sleep` with live subscribers (`--force` allows both), a duplicate `add`, a second daemon on one base, `--worktree` on a path that is not one, and every `hooks install` refusal of § 6a |
 | `5`  | the CLI and the daemon do not share a control protocol version (`"v"`)               |
 
 ### 6b. `exclude`: what the command writes

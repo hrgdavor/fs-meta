@@ -553,13 +553,13 @@ fn writeBatchFile(io: std.Io, dir: std.Io.Dir, name: []const u8, bytes: []const 
 
 // ---------------------------------------------------------------- retention (FORMAT.md § 17.6)
 
-/// How many generations a batch archive keeps by default: the newest thirty-two (FORMAT.md § 17.6).
+/// How many generations a batch archive keeps by default: the newest one hundred and twenty-eight (FORMAT.md § 17.6).
 ///
 /// The window is a policy of the archive, not of one batch, so it is a parameter of `rotate` rather than of
-/// `write`; the engine passes its own `keep_batches`, which defaults here. Thirty-two is about a month of one
-/// pass a day, or half an hour of one pass a minute, and it is small enough that the archive a long-lived tree
-/// accumulates stays bounded.
-pub const default_keep: usize = 32;
+/// `write`; the engine passes its own `keep_batches`, which defaults here. A day's passes with a 128-generation
+/// window cover about four months, or two hours at one pass a minute, and the daemon's byte ceiling
+/// (`retention.max_bytes`) still bounds what a large tree accumulates inside that window.
+pub const default_keep: usize = 128;
 
 /// The prefix a generation is renamed to while it is being removed. It is not eight hex digits, so a reader
 /// never mistakes a leftover for a batch; the next rotation deletes it.

@@ -21,11 +21,13 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The Java client's staged-build surface, against a fake Unix-socket server. Unix domain sockets are a JDK/OS
- * feature; the test skips where the platform refuses them, exactly like the daemon integration tests.
+ * The Java client's staged-build and {@code CLIENT_INFO} surface, against a fake Unix-socket server. Unix domain
+ * sockets are a JDK/OS feature; the test skips where the platform refuses them, exactly like the daemon
+ * integration tests.
  */
 class FsMetaDaemonClientTest {
 
@@ -244,9 +246,124 @@ class FsMetaDaemonClientTest {
         }
     }
 
+    @Test
+    void clientInfoCarriesTheIdentityBetweenHelloAndSubscribe() throws Exception {
+        List<Frame> sent = connectAndCapture(0x0108,
+                socket -> FsMetaDaemonClient.connect(socket, 0,
+                        new FsMetaDaemonClient.ClientIdentity("jcodebuddy-watch", "4.5.6", 4321)),
+                2);
+        assertClientInfo(sent.get(0), 4321, "jcodebuddy-watch", "4.5.6");
+        assertEquals(0x12, sent.get(1).kind());
+    }
+
+    @Test
+    void defaultIdentityIsSentEvenWhenTheCallerDoesNotPassOne() throws Exception {
+        List<Frame> sent = connectAndCapture(0x0108, socket -> FsMetaDaemonClient.connect(socket, 0), 2);
+        assertClientInfo(sent.get(0), FsMetaDaemonClient.ClientIdentity.defaults().pid(), "fsmeta-java", "");
+        assertEquals(0x12, sent.get(1).kind());
+    }
+
+    @Test
+    void clientInfoIsNotSentToADaemonOlderThan0108() throws Exception {
+        // A 0x0107 daemon would end the connection on the unknown kind, so the first frame after HELLO is already
+        // SUBSCRIBE_V3 and no CLIENT_INFO is written.
+        List<Frame> sent = connectAndCapture(0x0107,
+                socket -> FsMetaDaemonClient.connect(socket, 0, 0, 0, false, List.of(), List.of()), 1);
+        assertEquals(0x12, sent.get(0).kind());
+    }
+
+    @Test
+    void clientInfoIsClippedOnUtf8Boundaries() throws Exception {
+        // 63 ASCII bytes plus a two-byte character exceed the 64-byte name cap; a naive 64-byte cut would split the
+        // character, so the whole character is dropped. The version follows the same rule at 32 bytes.
+        String name = "a".repeat(63) + "é";
+        String version = "b".repeat(31) + "é";
+        List<Frame> sent = connectAndCapture(0x0108,
+                socket -> FsMetaDaemonClient.connect(socket, 0, 0, 0, false, List.of(), List.of(),
+                        new FsMetaDaemonClient.ClientIdentity(name, version, 77)),
+                2);
+        assertClientInfo(sent.get(0), 77, "a".repeat(63), "b".repeat(31));
+        assertEquals(0x12, sent.get(1).kind());
+    }
+
+    @Test
+    void clientInfoKeepsValuesThatExactlyFitTheCaps() throws Exception {
+        String name = "é".repeat(32); // 64 UTF-8 bytes, exactly the name cap
+        String version = "é".repeat(16); // 32 UTF-8 bytes, exactly the version cap
+        List<Frame> sent = connectAndCapture(0x0108,
+                socket -> FsMetaDaemonClient.connectV2(socket, 0, 0, false, List.of(), List.of(),
+                        new FsMetaDaemonClient.ClientIdentity(name, version, 9)),
+                2);
+        assertClientInfo(sent.get(0), 9, name, version);
+        assertEquals(0x0b, sent.get(1).kind());
+    }
+
+    /**
+     * Connect once to a fake daemon that announces {@code serverProtocol}, and return the first {@code frames}
+     * frames the client writes after its own {@code HELLO}. The connector lets each test exercise a different
+     * public {@code connect} overload while sharing the handshake.
+     */
+    private static List<Frame> connectAndCapture(int serverProtocol, Connector connector, int frames)
+            throws Exception {
+        try (FakeServer server = FakeServer.start()) {
+            List<Frame> sent = new ArrayList<>();
+            AtomicReference<Throwable> serverFailure = new AtomicReference<>();
+            Thread peer = new Thread(() -> {
+                try (SocketChannel channel = server.accept()) {
+                    assertEquals(0x01, readFrame(channel).kind);
+                    writeFrame(channel, 0x01, helloPayload(serverProtocol, 6));
+                    for (int i = 0; i < frames; i++) sent.add(readFrame(channel));
+                } catch (Throwable failure) {
+                    serverFailure.set(failure);
+                }
+            });
+            peer.start();
+
+            FsMetaDaemonClient client = connector.connect(server.path);
+            try (client) {
+                assertEquals(6, client.serverGeneration());
+            }
+            peer.join(5000);
+            if (serverFailure.get() != null) throw new AssertionError(serverFailure.get());
+            assertEquals(frames, sent.size());
+            return List.copyOf(sent);
+        } catch (UnsupportedOperationException | IOException unsupported) {
+            Assumptions.abort("Unix domain sockets are unavailable on this host: " + unsupported.getMessage());
+            return List.of(); // unreachable: abort throws
+        }
+    }
+
+    @FunctionalInterface
+    private interface Connector {
+        FsMetaDaemonClient connect(Path socket) throws IOException;
+    }
+
+    /** Decode the fixed prefix and both strings, and prove the frame is exactly as long as it declares. */
+    private static void assertClientInfo(Frame frame, long pid, String name, String version) {
+        assertEquals(0x16, frame.kind());
+        ByteBuffer payload = little(frame.payload());
+        assertEquals(pid, Integer.toUnsignedLong(payload.getInt()));
+        int nameLength = Short.toUnsignedInt(payload.getShort());
+        byte[] nameBytes = new byte[nameLength];
+        payload.get(nameBytes);
+        assertEquals(name, new String(nameBytes, StandardCharsets.UTF_8));
+        int versionLength = Short.toUnsignedInt(payload.getShort());
+        byte[] versionBytes = new byte[versionLength];
+        payload.get(versionBytes);
+        assertEquals(version, new String(versionBytes, StandardCharsets.UTF_8));
+        assertFalse(payload.hasRemaining());
+        assertEquals(6 + nameLength + 2 + versionLength, frame.payload().length);
+        assertEquals(name.getBytes(StandardCharsets.UTF_8).length, nameLength);
+        assertEquals(version.getBytes(StandardCharsets.UTF_8).length, versionLength);
+    }
+
     private static byte[] helloPayload(long generation) {
+        return helloPayload(0x0107, generation);
+    }
+
+    private static byte[] helloPayload(int protocol, long generation) {
         ByteBuffer payload = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
-        payload.putShort((short) 0x0107);
+        payload.putShort((short) protocol);
         payload.putShort((short) 64);
         payload.put((byte) 0);
         payload.put((byte) 0); // server

@@ -48,6 +48,22 @@ nothing is observed. `always` watches whether or not anybody is listening. `auto
 while at least one client is subscribed, and goes **asleep** after `idle_timeout_ms` (five minutes by default) with
 no clients: no watcher thread, no open tree handles, only the last published generation kept.
 
+**A client that is listening keeps the root awake.** `clients` in `roots list` is the subscribers that are listening,
+and the idle rule never sleeps a root with one. `root sleep` is the one command that can, and it refuses with exit
+code `4` while a client is listening unless you pass `--force`. A connection that has not sent its `SUBSCRIBE` — or
+one whose subscription the daemon had to drop after a failed write — is **attached, not listening**: `roots list`
+prints it as `0 client(s), 2 conn`, and it does not keep the root awake. That pair of numbers is the answer to "the
+daemon slept even though something was connected": `root status` lists every connection with whether it is listening,
+and `roots list --json` carries `clients`, `connections` and (in `root status`) `client_connections`. A client that
+connects and never speaks is visible the same way, and it does not block the root: the greeting and the `SUBSCRIBE`
+read run without the root's lock.
+
+**Each connection is also described, not just counted.** A client that speaks protocol `0x0108` sends `CLIENT_INFO`
+(name, version, pid) after the greeting, so `root status` prints `jcodebuddy-watch 0.4.2 (pid 1234)`; the daemon also
+reports the kernel's view (uid/gid everywhere POSIX, pid on Linux — `-1` on Windows, where `AF_UNIX` has no peer query)
+and the include/exclude filter the subscription carried. The name is a label, not a credential: the `0600` socket and
+the peer credentials are what the daemon trusts.
+
 Watching is event-driven: a watching root holds a `nightwatch` watch on its tree, and a burst of events becomes one
 engine pass (the quiet period is tuned by how long this machine's passes take). Nothing changing means nothing
 running, and each root schedules itself — one root's scan (or a client that stopped reading) never delays another

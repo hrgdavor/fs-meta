@@ -155,6 +155,7 @@ simultaneous-greeting rule anyway.
 | `0x13` | `APP_BATCH_START`    | `u64 batch_id`, `u16 stage`, `u16 flags`, `u64 started_ns` — see § APP_BATCHES         |
 | `0x14` | `APP_BATCH_FILE`     | `u64 batch_id`, `u8 change`, `u16 name_len`, name bytes — see § APP_BATCHES            |
 | `0x15` | `APP_BATCH_END`      | `u64 batch_id`, `u8 status` — see § APP_BATCHES                                        |
+| `0x16` | `CLIENT_INFO`        | `u32 pid`, `u16 name_len`, name, `u16 version_len`, version — see § CLIENT_INFO        |
 
 **`HELLO` is defined once**, in § Handshake; the row above is a pointer that keeps the kind numbering in one place,
 not a second payload layout.
@@ -321,7 +322,7 @@ apart; coalescing is per `(kind, phase)` per pass, not per operation.
 8. **A late subscriber is not replayed a finish.** Git events are a live signal, not a log: a client that subscribes
    after one was flushed learns the state from the batch. The history of git operations is `root status`'s job.
 
-**Git events are a daemon feature.** `fsmeta serve` announces `0x0107` and never emits `0x0a` (or `0x09`, or the
+**Git events are a daemon feature.** `fsmeta serve` announces `0x0108` and never emits `0x0a` (or `0x09`, or the
 staged-build frames): it has no scheduler and no git handling, so a consumer of `serve` gets batches only — the same
 asymmetry `STATE` already has.
 
@@ -528,6 +529,50 @@ the "this was generated" signal, not a replacement for the root batch.
 replay-only server and answers anything after `SUBSCRIBE` the same way it always has. `root status --json` reports
 the open count and the published/failed/timed-out counters; they are host state, never trio content.
 
+### CLIENT_INFO
+
+A daemon can tell *that* a client is attached, but not which one: the kernel answers uid/gid on POSIX (plus a pid on
+Linux) and nothing at all on Windows, where `AF_UNIX` has no peer query. `CLIENT_INFO` closes that gap by letting the
+client say what it is. It is **diagnostic and optional**: the daemon displays it (`fsmeta root status`), never makes a
+policy decision from it, and a client that never sends it is simply anonymous.
+
+**`CLIENT_INFO` (kind `0x16`, client → server, protocol `0x0108`)**
+
+```text
+u32  pid                 the client's own process id, 0 = none to report
+u16  name_len            1..64
+     name                UTF-8, e.g. `jcodebuddy-watch`
+u16  version_len         0..32
+     version             UTF-8, may be empty
+```
+
+**Where it goes.** After the client has read the server's `HELLO` — so it knows the greeting it just answered — and
+**before** its `SUBSCRIBE`, once, on its own connection:
+
+```text
+client → HELLO, CLIENT_INFO, SUBSCRIBE
+server → HELLO, STATE, START_BATCH … END_BATCH …
+```
+
+The daemon reads it in the handshake, before it starts the replay, so a slow wake scan or a large replay never hides
+who is attached. It also accepts the frame later in the stream (a client that sends it late is recorded, not
+punished) and records only the **first** one: the identity is a label for a connection, and a later frame would only
+make the label describe something else.
+
+**Send it only to a daemon that can read it.** The frame is gated on the *server's* announced minor, not on the
+client's own: a `0x0107` daemon ends the connection on an unknown kind, so a client sends `CLIENT_INFO` only when
+`HELLO.protocol` has the same major and a minor `>= 8`. That is what keeps one library usable against an older
+daemon — it simply stays anonymous there.
+
+**Refusals.** A payload whose `name_len` is 0 or above 64, whose `version_len` is above 32, or whose lengths disagree
+with the frame's `length` is `ERROR{protocol}` (detail `malformed CLIENT_INFO`) and the connection ends: a truncated
+or padded identity is a broken frame, not a shorter one. The daemon never clamps a frame that claims to be valid —
+cutting a name is the client's job, before it writes the frame.
+
+**Bounds and trust.** Both caps exist because the identity is shown to a person and stored per connection; nothing but
+the status page reads it. It is **not authentication**: a client can claim any name, and the peer credentials plus the
+`0600` socket mode remain the boundary (§ Owner-only sockets). It is host state, never trio content.
+
 ### What the wire deliberately does not carry
 
 - **File contents.** A client that needs a file's bytes asks the host OS, not the engine; the engine hashes on request
@@ -614,7 +659,8 @@ Minor versions are negotiated by allowance: a newer minor may append fields afte
 **This implementation does not use that allowance yet** — it accepts `length = 24` exactly and refuses a longer
 greeting (see § Values this implementation pins). Major versions change the layout and are refused rather than guessed.
 
-After the greeting the client sends `SUBSCRIBE {from_batch}`; the server replies with `HELLO`-derived replay
+After the greeting the client sends `SUBSCRIBE {from_batch}` — optionally preceded by one `CLIENT_INFO` (§ CLIENT_INFO),
+which is where the daemon learns which program is attached; the server replies with `HELLO`-derived replay
 (`START_BATCH` … `END_BATCH` per generation) or the live stream. There is no "who speaks first" question because both
 greet at once, and no state machine whose order can deadlock.
 
@@ -623,16 +669,18 @@ greet at once, and no state machine whose order can deadlock.
 The layout above is the format. Three of its values are this implementation's choice, and they are pinned here so a
 client author reads them instead of inferring them from the server's bytes.
 
-**`protocol` is `0x0107`** — major 1, minor 7. A client must use major 1; a different major is
+**`protocol` is `0x0108`** — major 1, minor 8. A client must use major 1; a different major is
 `unsupported-version`. The minor is negotiated by allowance, as above. Minor 1 is the `STATE` frame (§ STATE), minor
 2 is `GIT_EVENT` (§ GIT_EVENT), minor 3 is the staged-build barrier, minor 4 adds the streamed stage batch, minor 5
 adds `SUBSCRIBE_V3` with the stage-batch replay cursor (§ BUILD_STAGES), minor 6 adds the app-published
-`APP_BATCH_*` frames (§ APP_BATCHES), and minor 7 lets an app batch supply each file's identity instead of making
-the daemon hash it again; there are no deployed clients, so each bump was made once and every
-implementation was updated together — no capability bit gates either, and a `0x0100`–`0x0106` caller is still
+`APP_BATCH_*` frames (§ APP_BATCHES), minor 7 lets an app batch supply each file's identity instead of making
+the daemon hash it again, and minor 8 adds the optional `CLIENT_INFO` frame (§ CLIENT_INFO), in which a client says
+what it is; there are no deployed clients, so each bump was made once and every
+implementation was updated together — no capability bit gates either, and a `0x0100`–`0x0107` caller is still
 accepted because the major matches. A minor-2 client that does not know `0x0a` must refuse it rather than skip it (an
 unknown kind closes the connection), which is why the bump is a bump: a reader must be able to say "I do not know
-this frame".
+this frame". `CLIENT_INFO` is the one frame a client sends conditionally, on the server's minor: the alternative —
+sending it to a daemon that cannot read it — would end the connection.
 
 **`ERROR` codes** are the `u16 code` at offset 0 of the payload (kind `0x05`). The number is the contract: the UTF-8
 message that follows begins with the code's word and `: `, then detail for a human, so a client branches on the number

@@ -107,10 +107,14 @@ fn chmodAbsolute(io: std.Io, absolute_path: []const u8, permissions: std.Io.File
 // --------------------------------------------------------------------------------------------- peers
 
 /// One end's kernel-reported identity. The fields are the platform's, not a normalised invention: `uid`/`gid` are
-/// the effective ids the peer had when it connected (`SO_PEERCRED` on Linux, `getpeereid(2)` elsewhere).
+/// the effective ids the peer had when it connected (`SO_PEERCRED` on Linux, `getpeereid(2)` elsewhere), and `pid`
+/// is the peer's process id on the one platform that reports it through the same query — Linux reads it from
+/// `struct ucred`. `pid = 0` means *this platform does not say* (every other platform, Windows included); it is a
+/// diagnostic, never a check.
 pub const Peer = struct {
     uid: u32,
     gid: u32,
+    pid: u32 = 0,
 };
 
 /// The answer to "may this connection be served?".
@@ -150,16 +154,24 @@ pub fn ownPeer() ?Peer {
 ///
 /// A query that fails is `unavailable`, never `same_user`: a refused syscall is not evidence of a friend.
 pub fn peerAuthentication(stream: std.Io.net.Stream) PeerAuthentication {
-    const theirs = kernelPeer(stream) orelse return .unavailable;
+    return classify(kernelPeer(stream));
+}
+
+/// The verdict for a peer the caller already queried. Split from `peerAuthentication` so one `kernelPeer` call can
+/// serve both the decision and the report (`root status` names the peer), instead of two syscalls answering the same
+/// question — and so the question "what did the kernel say" has one answer per connection.
+pub fn classify(theirs: ?Peer) PeerAuthentication {
+    const peer = theirs orelse return .unavailable;
     const ours = ownPeer() orelse return .unavailable;
-    return if (sameCredentials(ours, theirs)) .same_user else .other_user;
+    return if (sameCredentials(ours, peer)) .same_user else .other_user;
 }
 
 /// The kernel's answer for `stream`, or `null` when this platform cannot answer or the query failed.
 ///
-/// Linux reads `struct ucred` through `SO_PEERCRED`; macOS and the BSDs (including DragonFly) call
-/// `getpeereid(2)`. Anything else — Windows, WASI — returns `null`, which the module comment documents as a gap.
-fn kernelPeer(stream: std.Io.net.Stream) ?Peer {
+/// Linux reads `struct ucred` through `SO_PEERCRED` — which carries the peer's **pid** as well as its ids — and
+/// macOS and the BSDs (including DragonFly) call `getpeereid(2)`, which reports ids only. Anything else — Windows,
+/// WASI — returns `null`, which the module comment documents as a gap.
+pub fn kernelPeer(stream: std.Io.net.Stream) ?Peer {
     switch (comptime builtin.os.tag) {
         .linux => {
             // The Linux ABI's `struct ucred`: three 32-bit words, no padding at this size. It is `extern` so the
@@ -184,7 +196,8 @@ fn kernelPeer(stream: std.Io.net.Stream) ?Peer {
                 else => return null,
             }
             if (length < @sizeOf(Ucred)) return null;
-            return .{ .uid = cred.uid, .gid = cred.gid };
+            // `ucred.pid` is the thread group's leader on Linux, i.e. the process a person would name.
+            return .{ .uid = cred.uid, .gid = cred.gid, .pid = if (cred.pid > 0) @intCast(cred.pid) else 0 };
         },
         .macos, .freebsd, .netbsd, .openbsd, .dragonfly => {
             var uid: std.posix.uid_t = 0;

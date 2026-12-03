@@ -61,12 +61,25 @@ export const KIND = {
   APP_BATCH_START: 0x13,
   APP_BATCH_FILE: 0x14,
   APP_BATCH_END: 0x15,
+  CLIENT_INFO: 0x16,
 };
 
-/** The protocol this client speaks: major 1, minor 7 (`0x0107`). It subscribes with the original form; the
+/** The protocol this client speaks: major 1, minor 8 (`0x0108`). It subscribes with the original form; the
  *  staged-build frames are for clients that opt into `SUBSCRIBE_V2`/`SUBSCRIBE_V3` (`FORMAT.socket.md` § BUILD_STAGES),
- *  and `APP_BATCH_*` lets a builder publish its own output (§ APP_BATCHES). */
-export const PROTOCOL = 0x0107;
+ *  `APP_BATCH_*` lets a builder publish its own output (§ APP_BATCHES), and `CLIENT_INFO` lets it say what it is —
+ *  sent only to a daemon that announces `0x0108`, because an older one would end the connection on an unknown kind
+ *  (§ CLIENT_INFO). */
+export const PROTOCOL = 0x0108;
+
+/** The minor that first understands `CLIENT_INFO`. */
+export const PROTOCOL_CLIENT_INFO = 0x0108;
+
+/** `CLIENT_INFO`'s two string caps (`FORMAT.socket.md` § CLIENT_INFO). */
+export const CLIENT_INFO_MAX_NAME = 64;
+export const CLIENT_INFO_MAX_VERSION = 32;
+
+/** What this library calls itself unless a caller says otherwise. */
+export const CLIENT_NAME = 'fsmeta-js';
 
 /** APP_BATCH_START.flags bit 0: every file in the batch carries its identity (protocol 0x0107). */
 export const APP_FLAG_HASHES = 0x01;
@@ -196,6 +209,37 @@ export function helloPayload({
   payload.writeBigUInt64LE(u64(generation), 8);
   payload.writeBigUInt64LE(u64(maxFrame), 16);
   return payload;
+}
+
+/**
+ * `CLIENT_INFO`: what this client calls itself (`FORMAT.socket.md` § CLIENT_INFO). `pid` defaults to this process,
+ * which is the number an operator sees in `fsmeta root status`; a name or version longer than the wire's cap is cut
+ * rather than refused, because a label must never be the reason a subscription fails.
+ */
+export function clientInfoPayload({ pid = defaultClientPid(), name = CLIENT_NAME, version = '' } = {}) {
+  const nameBytes = Buffer.from(String(name).slice(0, CLIENT_INFO_MAX_NAME), 'utf8');
+  const versionBytes = Buffer.from(String(version).slice(0, CLIENT_INFO_MAX_VERSION), 'utf8');
+  const head = Buffer.alloc(6);
+  head.writeUInt32LE(pid >>> 0, 0);
+  head.writeUInt16LE(nameBytes.length, 4);
+  const versionLength = Buffer.alloc(2);
+  versionLength.writeUInt16LE(versionBytes.length, 0);
+  return Buffer.concat([head, nameBytes, versionLength, versionBytes]);
+}
+
+/** This process's pid, or `0` where the runtime does not expose one. */
+export function defaultClientPid() {
+  const pid = Number(process.pid);
+  return Number.isInteger(pid) && pid > 0 ? pid : 0;
+}
+
+/**
+ * Whether a daemon's announced protocol understands `CLIENT_INFO`. The client's *own* minor is not the test: an
+ * older daemon would end the connection on a kind it does not know, so the frame goes out only when the server says
+ * it can read it.
+ */
+export function supportsClientInfo(protocol) {
+  return (protocol >>> 8) === (PROTOCOL_CLIENT_INFO >>> 8) && (protocol & 0xff) >= (PROTOCOL_CLIENT_INFO & 0xff);
 }
 
 /**
@@ -474,10 +518,12 @@ export class StageClient {
    * @param {import('node:net').Socket} socket
    * @param {{ stage?: number, builder?: boolean, onEvent?: (event: any) => void }} options
    */
-  constructor(socket, { stage = 0, builder = false, onEvent = null } = {}) {
+  constructor(socket, { stage = 0, builder = false, onEvent = null, client = null } = {}) {
     this.socket = socket;
     this.stage = stage;
     this.builder = builder;
+    /** What this client says it is (`CLIENT_INFO`), sent once the daemon's `HELLO` shows it can read it. */
+    this.client = client;
     this.onEvent = onEvent;
     this.serverGeneration = 0n;
     this.closed = false;
@@ -509,19 +555,22 @@ export class StageClient {
    *   include?: string[],
    *   exclude?: string[],
    *   onEvent?: (event: any) => void,
+   *   client?: { name?: string, version?: string, pid?: number },
    *   timeoutMs?: number,
    * }} [options] `fromStageBatch: null` selects `SUBSCRIBE_V2` (no stage archive); the default is V3.
+   *   `client` is the identity this connection reports to `fsmeta root status` (§ CLIENT_INFO); it defaults to
+   *   `fsmeta-js` with this process's pid, and a caller with a better name should pass one.
    * @returns {Promise<StageClient>}
    */
   static connect(socketPath, options = {}) {
     const {
       stage = 0, builder = false, fromBatch = 0n, fromStageBatch = 0n,
-      include = [], exclude = [], timeoutMs = 10_000, onEvent = null,
+      include = [], exclude = [], timeoutMs = 10_000, onEvent = null, client: clientIdentity = null,
     } = options;
     return new Promise((resolvePromise, reject) => {
       const socket = connect({ path: socketPath });
       socket.setNoDelay(true);
-      const client = new StageClient(socket, { stage, builder, onEvent });
+      const client = new StageClient(socket, { stage, builder, onEvent, client: clientIdentity ?? { name: CLIENT_NAME } });
       let connected = false;
       const timer = setTimeout(() => {
         client.close();
@@ -704,6 +753,14 @@ export class StageClient {
         if (payload.readUInt16LE(2) !== ENTRY_SIZE) throw new Error('daemon uses a different entry size');
         if (payload.readUInt8(4) !== 0) throw new Error('daemon uses a different hash');
         this.serverGeneration = payload.readBigUInt64LE(8);
+        // The identity frame is sent only now, because only the server's own `HELLO` says whether an older daemon
+        // would end the connection on an unknown kind. Sending it here (rather than in the connect tick, with the
+        // `SUBSCRIBE`) is what makes this client safe against every daemon that can still be running.
+        const identity = this.client;
+        if (identity && supportsClientInfo(protocol)) {
+          this.client = null;
+          this.socket.write(frame(KIND.CLIENT_INFO, clientInfoPayload(identity)));
+        }
         this.#emit({ type: 'hello', generation: this.serverGeneration, protocol });
         return;
       }

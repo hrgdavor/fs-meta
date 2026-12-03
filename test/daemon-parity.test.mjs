@@ -46,8 +46,8 @@ const ENTRY_SIZE = 64;
 /** `STATE`'s state table, in the order the byte encodes it (`FORMAT.socket.md` § STATE). */
 const STATE_NAMES = ['off', 'asleep', 'waking', 'watching'];
 
-/** The daemon's protocol: major 1, minor 7 adds per-file identities to the app-published batch frames (`wire.zig`). */
-const DAEMON_PROTOCOL = 0x0107;
+/** The daemon's protocol: major 1, minor 8 adds `CLIENT_INFO` to the 0x0107 frames (`wire.zig`). */
+const DAEMON_PROTOCOL = 0x0108;
 
 const scratchDirs = [];
 const children = [];

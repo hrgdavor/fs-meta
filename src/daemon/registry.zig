@@ -30,8 +30,13 @@ const std = @import("std");
 const state = @import("state.zig");
 const paths = @import("paths.zig");
 
-/// How many generations of `batches/` one root retains. The format's own default (FORMAT.md § 17.6).
-pub const default_max_batches: u64 = 32;
+/// How many generations of `batches/` one root retains. The format's own default (FORMAT.md § 17.6), which the
+/// engine (`batch.default_keep`) uses too: 128.
+///
+/// The count is only one of the two ceilings. A large tree reaches `default_max_bytes` first, and rotation then
+/// drops the oldest generations below the count — the window the format promises is a *maximum*, not a guarantee
+/// that 128 generations survive a tree that fills 64 MiB with a few dozen batches.
+pub const default_max_batches: u64 = 128;
 
 /// How often a root's own scheduler wakes, in milliseconds, and the range a record may choose.
 ///

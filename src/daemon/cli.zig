@@ -16,7 +16,7 @@
 //! | `1`  | a usage error, or a failure the daemon reported without a table entry    |
 //! | `2`  | no such root (or `root add` of a directory that does not exist)          |
 //! | `3`  | the daemon is not running                                               |
-//! | `4`  | refused by policy (`wake` on `off`, `remove` with live clients, a duplicate add) |
+//! | `4`  | refused by policy (`wake` on `off`, `remove` or `sleep` with live clients, a duplicate add) |
 //! | `5`  | the CLI and the daemon do not share a control protocol version           |
 //!
 //! The codes come from `control.Exit`, so the daemon's `code` field and the process's status are one table.
@@ -49,7 +49,7 @@ pub const usage =
     \\  fsmeta root set <id> keep-batches <n>
     \\  fsmeta root set <id> worktrees on|off
     \\  fsmeta root set <id> gitwatch on|off
-    \\  fsmeta root sleep <id>
+    \\  fsmeta root sleep <id> [--force]
     \\  fsmeta root wake <id>
     \\  fsmeta root status <id> [--json]
     \\  fsmeta daemon hooks install <root> [--force]
@@ -625,11 +625,12 @@ fn rootsCommand(io: std.Io, arena: std.mem.Allocator, layout: paths.Layout, args
             }
         }
         var idle_buffer: [32]u8 = undefined;
-        print(io, "{s}  {s:<8}  {s:<6}  {d} client(s)  idle {s}  {s}{s}", .{
+        var clients_buffer: [64]u8 = undefined;
+        print(io, "{s}  {s:<8}  {s:<6}  {s}  idle {s}  {s}{s}", .{
             stringFieldValue(item, "id") orelse "?",
             stringFieldValue(item, "state") orelse "?",
             stringFieldValue(item, "mode") orelse "?",
-            integerFieldValue(item, "clients") orelse 0,
+            clientColumn(item, &clients_buffer),
             formatDuration(integerFieldValue(item, "idle_timeout_ms") orelse 0, &idle_buffer),
             stringFieldValue(item, "root") orelse "?",
             if (listing.worktree) "  worktree" else "",
@@ -640,6 +641,22 @@ fn rootsCommand(io: std.Io, arena: std.mem.Allocator, layout: paths.Layout, args
     if (result(reply).object.get("partial")) |partial| {
         if (partial.bool) print(io, "note: some roots were busy; `--json` says which and why", .{});
     }
+}
+
+/// The clients column of one `roots list` row: who is *listening* for changes, and — only when it differs — how many
+/// connections are attached in total.
+///
+/// The two numbers are one field because the interesting state is their difference: `clients` is the subscribers a
+/// root is awake for, `connections` is every socket attached to it. A client that connected and never sent
+/// `SUBSCRIBE` (or whose subscription the daemon dropped) therefore shows up as `0 client(s), 1 conn` instead of
+/// disappearing, which is the question this column exists to answer.
+fn clientColumn(item: std.json.Value, buffer: *[64]u8) []const u8 {
+    const listeners = integerFieldValue(item, "clients") orelse 0;
+    const connections = integerFieldValue(item, "connections") orelse listeners;
+    if (connections == listeners) {
+        return std.fmt.bufPrint(buffer, "{d} client(s)", .{listeners}) catch "?";
+    }
+    return std.fmt.bufPrint(buffer, "{d} client(s), {d} conn", .{ listeners, connections }) catch "?";
 }
 
 /// One row of `roots list`'s text output: the root object, its original position (a stable tiebreak inside a repo)
@@ -838,6 +855,9 @@ fn rootSimple(io: std.Io, arena: std.mem.Allocator, layout: paths.Layout, args: 
     try control.writeString(writer, command);
     try writer.writeAll(",\"root\":");
     try control.writeString(writer, target);
+    // `root sleep --force` is the only command that sends `force` from here: a root with listening clients refuses a
+    // plain sleep (`FORMAT.daemon.md` § 2), and `--force` is how a caller says it means to stop the stream anyway.
+    if (std.mem.eql(u8, command, "root.sleep") and args.force) try writer.writeAll(",\"force\":true");
     try writer.writeByte('}');
 
     const reply = (try request(io, arena, layout, request_bytes.written())) orelse exitNotRunning(io, layout);
@@ -861,12 +881,17 @@ fn rootStatus(io: std.Io, arena: std.mem.Allocator, layout: paths.Layout, args: 
     const root = result(reply).object.get("root") orelse result(reply);
     var idle_buffer: [32]u8 = undefined;
     print(io, "{s}  {s}", .{ stringFieldValue(root, "id") orelse "?", stringFieldValue(root, "root") orelse "?" });
-    print(io, "  mode {s}, state {s} ({s}), {d} client(s)", .{
+    // Listening clients and attached connections are two numbers on purpose: `clients` is who the root is watching
+    // for, `connections` is who is attached to its socket. The gap is a client that has not subscribed. An older
+    // daemon has only the first, so the second falls back to it rather than printing a misleading zero.
+    print(io, "  mode {s}, state {s} ({s}), {d} client(s) listening, {d} connection(s)", .{
         stringFieldValue(root, "mode") orelse "?",
         stringFieldValue(root, "state") orelse "?",
         stringFieldValue(root, "reason") orelse "?",
         integerFieldValue(root, "clients") orelse 0,
+        integerFieldValue(root, "connections") orelse integerFieldValue(root, "clients") orelse 0,
     });
+    printClients(io, root);
     print(io, "  idle {s}, tick {d} ms, head batch {d}, {d} pass(es), {d} wake(s)", .{
         formatDuration(integerFieldValue(root, "idle_timeout_ms") orelse 0, &idle_buffer),
         integerFieldValue(root, "tick_ms") orelse registry.default_tick_ms,
@@ -944,6 +969,123 @@ fn rootStatus(io: std.Io, arena: std.mem.Allocator, layout: paths.Layout, args: 
 fn rootTarget(args: Args) ?[]const u8 {
     if (args.positional.items.len < 2) return null;
     return args.positional.items[1];
+}
+
+/// The per-connection rows of `root status`: one line per attached client, oldest first.
+///
+/// A `listening` row is subscribed and receives batches; an `attached` row is connected and receiving nothing, which
+/// is the state that used to be invisible — a root could sleep with a client attached and the only trace was
+/// `0 client(s)`. The rows are capped by the daemon (`root_mod.max_connection_reports`); the remainder is stated,
+/// never implied, and `connection(s)` above the list is always the exact count.
+fn printClients(io: std.Io, root: std.json.Value) void {
+    const rows = switch (root.object.get("client_connections") orelse return) {
+        .array => |array| array.items,
+        else => return,
+    };
+    if (rows.len == 0) return;
+    print(io, "  clients:", .{});
+    for (rows, 0..) |row, index| {
+        const listening = boolFieldValue(row, "listening") orelse false;
+        const builder = boolFieldValue(row, "builder") orelse false;
+        const stage = integerFieldValue(row, "stage") orelse 0;
+        const from_batch = integerFieldValue(row, "from_batch") orelse 0;
+        const last_frame = signedFieldValue(row, "last_frame_for_ms") orelse -1;
+        var state_buffer: [80]u8 = undefined;
+        const state_text = if (listening)
+            std.fmt.bufPrint(&state_buffer, "listening, stage {d}{s}, from batch {d}", .{
+                stage,
+                if (builder) " (builder)" else "",
+                from_batch,
+            }) catch "listening"
+        else
+            "attached, no SUBSCRIBE (not listening for changes)";
+        var age_buffer: [32]u8 = undefined;
+        const age_text = formatAge(signedFieldValue(row, "connected_for_ms") orelse 0, &age_buffer);
+        var frame_buffer: [64]u8 = undefined;
+        var frame_age_buffer: [32]u8 = undefined;
+        const frame_text = if (last_frame < 0)
+            "no frame yet"
+        else
+            std.fmt.bufPrint(&frame_buffer, "last frame {s} ago", .{formatAge(last_frame, &frame_age_buffer)}) catch "";
+        print(io, "    #{d}  {s}, connected {s}, {s}", .{ index + 1, state_text, age_text, frame_text });
+        printClientDetails(io, row);
+    }
+    const total = integerFieldValue(root, "connections") orelse rows.len;
+    if (total > rows.len) print(io, "    … {d} more connection(s) not listed", .{total - rows.len});
+}
+
+/// The second line of one connection row: who the client says it is, who the kernel says it is, what it subscribed
+/// for, and what it holds open — each part only when there is something to show, so an anonymous unfiltered listener
+/// keeps one line. A part the platform cannot answer (`peer_uid = -1` on Windows) is left out rather than printed as
+/// a zero, which would read as "uid 0".
+fn printClientDetails(io: std.Io, row: std.json.Value) void {
+    var buffer: [384]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var first = true;
+
+    const name = stringFieldValue(row, "client_name") orelse "";
+    const version = stringFieldValue(row, "client_version") orelse "";
+    const client_pid = integerFieldValue(row, "client_pid") orelse 0;
+    if (name.len > 0 or client_pid > 0) {
+        separate(&writer, &first);
+        if (name.len > 0) {
+            writer.print("{s}", .{name}) catch return;
+            if (version.len > 0) writer.print(" {s}", .{version}) catch return;
+            if (client_pid > 0) writer.print(" (pid {d})", .{client_pid}) catch return;
+        } else {
+            writer.print("pid {d}", .{client_pid}) catch return;
+        }
+    }
+
+    const uid = signedFieldValue(row, "peer_uid") orelse -1;
+    if (uid >= 0) {
+        const gid = signedFieldValue(row, "peer_gid") orelse -1;
+        const peer_pid = signedFieldValue(row, "peer_pid") orelse -1;
+        separate(&writer, &first);
+        writer.print("peer uid {d} gid {d}", .{ uid, gid }) catch return;
+        if (peer_pid >= 0) writer.print(" pid {d}", .{peer_pid}) catch return;
+    }
+
+    // The filter, in the client's own words: the first pattern of each list, and a `+N more` when the count says the
+    // list is longer than the one shown.
+    const include = stringFieldValue(row, "filter_include") orelse "";
+    const include_count = integerFieldValue(row, "filter_include_count") orelse 0;
+    const exclude = stringFieldValue(row, "filter_exclude") orelse "";
+    const exclude_count = integerFieldValue(row, "filter_exclude_count") orelse 0;
+    if (include.len > 0 or exclude.len > 0) {
+        separate(&writer, &first);
+        writer.writeAll("filter") catch return;
+        if (include.len > 0) {
+            writer.print(" include {s}", .{include}) catch return;
+            if (include_count > 1) writer.print(" (+{d})", .{include_count - 1}) catch return;
+        }
+        if (exclude.len > 0) {
+            writer.print(" exclude {s}", .{exclude}) catch return;
+            if (exclude_count > 1) writer.print(" (+{d})", .{exclude_count - 1}) catch return;
+        }
+    }
+
+    const app_batches = integerFieldValue(row, "app_batches") orelse 0;
+    if (app_batches > 0) {
+        separate(&writer, &first);
+        writer.print("{d} open batch(es)", .{app_batches}) catch return;
+    }
+
+    const builder = boolFieldValue(row, "builder") orelse false;
+    const done_through = integerFieldValue(row, "done_through") orelse 0;
+    if (builder) {
+        separate(&writer, &first);
+        writer.print("builder, acked through {d}", .{done_through}) catch return;
+    }
+
+    if (first) return; // nothing to say: the row above is the whole description
+    print(io, "        {s}", .{writer.buffered()});
+}
+
+/// ` · ` between the parts of one detail line, and nothing before the first.
+fn separate(writer: *std.Io.Writer, first: *bool) void {
+    if (!first.*) writer.writeAll(" · ") catch return;
+    first.* = false;
 }
 
 /// A reply line and its parsed value. `raw` is what `--json` prints, byte for byte; `document` owns the memory
@@ -1027,6 +1169,19 @@ fn integerFieldValue(value: std.json.Value, key: []const u8) ?u64 {
     };
     return switch (object.get(key) orelse return null) {
         .integer => |number| if (number < 0) null else @intCast(number),
+        else => null,
+    };
+}
+
+/// A field that may legitimately be negative: `last_frame_for_ms = -1` says the client has never sent a frame, which
+/// is different from "0 ms ago", so the "negative means absent" rule `integerFieldValue` applies would erase it.
+fn signedFieldValue(value: std.json.Value, key: []const u8) ?i64 {
+    const object = switch (value) {
+        .object => |object| object,
+        else => return null,
+    };
+    return switch (object.get(key) orelse return null) {
+        .integer => |number| number,
         else => null,
     };
 }
@@ -1139,6 +1294,14 @@ pub fn formatDuration(milliseconds: u64, buffer: *[32]u8) []const u8 {
     if (milliseconds % 60_000 == 0) return std.fmt.bufPrint(buffer, "{d}m", .{milliseconds / 60_000}) catch "?";
     if (milliseconds % 1_000 == 0) return std.fmt.bufPrint(buffer, "{d}s", .{milliseconds / 1_000}) catch "?";
     return std.fmt.bufPrint(buffer, "{d}ms", .{milliseconds}) catch "?";
+}
+
+/// An elapsed time, for a connection's age. Unlike `formatDuration`, `0` is "now", not "never": an age is always a
+/// measurement, while a zero setting means "off".
+fn formatAge(milliseconds: i64, buffer: *[32]u8) []const u8 {
+    const clamped: u64 = @intCast(@max(milliseconds, 0));
+    if (clamped == 0) return "0ms";
+    return formatDuration(clamped, buffer);
 }
 
 /// A byte count for a human: `512 B`, `1.5 KiB`, `4.0 MiB`. The exact number is in `--json`; this is the summary

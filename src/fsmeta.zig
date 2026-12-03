@@ -95,7 +95,7 @@ const usage =
     \\                               (port 8765; --http=0 asks the OS for any free port)
     \\  --stats                      print where the pass spent its time
     \\  --since <timestamp>          mtime filter for glob (ISO-8601 or relative: 1h, 30m, 2d)
-    \\  --keep-batches <n>           how many generations of batch history to retain (default 32)
+    \\  --keep-batches <n>           how many generations of batch history to retain (default 128)
     \\  --json                       emit results as a JSON array
     \\  --include <pattern>          reconcile/merge: only send names matching this gitignore pattern
     \\                               (repeatable; a name must match at least one to be sent)

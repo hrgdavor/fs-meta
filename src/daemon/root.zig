@@ -124,6 +124,76 @@ const PassKind = enum {
     }
 };
 
+/// How many connections `root status` describes one by one. A root with more is still counted exactly in
+/// `Snapshot.connections`; the report is a diagnostic of the first few, not a second source of truth.
+pub const max_connection_reports = 8;
+
+/// How much of a subscription's first include/exclude pattern a report carries. The patterns are the client's own
+/// words, so a clipped one is marked with an ellipsis and the counts say how many there are.
+pub const max_filter_report = 48;
+
+/// `n` zero bytes. Used for the fixed report buffers, so a snapshot is plain data with no allocator and no lifetime.
+fn zeroBytes(comptime n: usize) [n]u8 {
+    var out: [n]u8 = undefined;
+    for (&out) |*byte| byte.* = 0;
+    return out;
+}
+
+/// What a client calls itself (`CLIENT_INFO`, protocol `0x0108`), in fixed arrays: it is a label that `root status`
+/// displays, never a trust input, and fixed arrays keep a snapshot owned by nothing.
+pub const ClientIdentity = struct {
+    pid: u32 = 0,
+    name_len: u8 = 0,
+    name: [wire.client_info_max_name]u8 = zeroBytes(wire.client_info_max_name),
+    version_len: u8 = 0,
+    version: [wire.client_info_max_version]u8 = zeroBytes(wire.client_info_max_version),
+};
+
+/// What the kernel said about the peer, in the report's shape. `-1` is "this platform cannot say" — every field on
+/// Windows, where `AF_UNIX` has no peer query at all (`socket_security.zig` documents the gap).
+pub const PeerInfo = struct {
+    uid: i64 = -1,
+    gid: i64 = -1,
+    pid: i64 = -1,
+};
+
+/// One live connection on a root's socket, as `root status` reports it. Host state: it says who is attached and
+/// whether that client is listening, and it is never trio content.
+pub const ConnectionReport = struct {
+    /// The client completed `SUBSCRIBE` and receives batches. **This** is the flag that keeps an `auto` root awake;
+    /// a connection that is merely open is reported, not a reason to watch.
+    listening: bool = false,
+    /// The client acknowledges batches and therefore holds the stage barrier (`FORMAT.socket.md` § BUILD_STAGES).
+    builder: bool = false,
+    /// The stage the connection subscribed to; `0` for a connection that has not subscribed.
+    stage: u16 = 0,
+    /// The generation the client asked to resume from (`SUBSCRIBE.from_batch`); `0` for one that has not asked.
+    from_batch: u64 = 0,
+    /// How long the connection has been open.
+    connected_for_ms: i64 = 0,
+    /// How long since the client last sent a frame (`PING`, `BUILD_DONE`, an app-batch frame). `-1` means it has
+    /// never sent one, which is exactly what a socket that was opened and never spoken on looks like.
+    last_frame_for_ms: i64 = -1,
+    /// How many frames the client has sent on this connection.
+    frames: u64 = 0,
+    /// What the client calls itself; empty for a client older than `0x0108` or one that chose not to say.
+    client: ClientIdentity = .{},
+    /// The kernel's view of the peer (uid/gid, and pid on Linux).
+    peer: PeerInfo = .{},
+    /// How many include/exclude patterns the subscription carries, and the first of each (clipped at
+    /// `max_filter_report`, with an ellipsis when it was cut). A filter is often the clearest hint of what a client is.
+    filter_include_count: u16 = 0,
+    filter_exclude_count: u16 = 0,
+    filter_include: [max_filter_report]u8 = zeroBytes(max_filter_report),
+    filter_include_len: u8 = 0,
+    filter_exclude: [max_filter_report]u8 = zeroBytes(max_filter_report),
+    filter_exclude_len: u8 = 0,
+    /// Batches this connection has open right now (`APP_BATCH_*`), and for a builder the newest generation it has
+    /// acknowledged. `done_through` stays `0` for a listener, which acknowledges nothing.
+    app_batches: u32 = 0,
+    done_through: u64 = 0,
+};
+
 /// What a client sees about a root, without the lock held. Plain data: the daemon formats it as JSON, and a
 /// test asserts the fields rather than parsing the wire.
 pub const Snapshot = struct {
@@ -132,7 +202,15 @@ pub const Snapshot = struct {
     mode: state.Mode,
     phase: state.Phase,
     reason: state.Reason,
+    /// The clients that are **listening**: subscribed consumers, the ones that keep an `auto` root awake.
     clients: u32,
+    /// Every live connection on this root's socket, subscribed or not. `clients == connections` means every attached
+    /// client is listening; `connections > clients` is a client that connected and has not subscribed (or whose
+    /// subscription the daemon had to drop), which is the difference `roots list` and `root status` must show.
+    connections: u32 = 0,
+    /// The first `connection_reports_len` live connections, oldest first, for `root status`.
+    connection_reports: [max_connection_reports]ConnectionReport = zeroConnectionReports(),
+    connection_reports_len: u8 = 0,
     idle_timeout_ms: u64,
     /// The root's effective scheduler tick, in milliseconds: its record's `tick_ms`, clamped to the registry's range.
     /// A tuning value, not a protocol field — it says how often this root's task checks its timers and event burst.
@@ -225,6 +303,28 @@ fn zeroStamps() [8]std.atomic.Value(u64) {
     var stamps: [8]std.atomic.Value(u64) = undefined;
     for (&stamps) |*slot| slot.* = std.atomic.Value(u64).init(0);
     return stamps;
+}
+
+/// An all-zero report array: the struct default for `Snapshot.connection_reports`.
+fn zeroConnectionReports() [max_connection_reports]ConnectionReport {
+    var reports: [max_connection_reports]ConnectionReport = undefined;
+    for (&reports) |*report| report.* = .{};
+    return reports;
+}
+
+/// Copy the first pattern of a filter list into a report buffer: verbatim when it fits, otherwise clipped and marked
+/// with an ellipsis so a shortened pattern is never mistaken for the whole one. Returns the bytes written.
+fn clipPattern(out: []u8, patterns: []const filter_mod.Pattern) u8 {
+    if (patterns.len == 0) return 0;
+    const bytes = patterns[0].bytes;
+    if (bytes.len <= out.len) {
+        @memcpy(out[0..bytes.len], bytes);
+        return @intCast(bytes.len);
+    }
+    const keep = out.len - "…".len;
+    @memcpy(out[0..keep], bytes[0..keep]);
+    @memcpy(out[keep..][0.."…".len], "…");
+    return @intCast(out.len);
 }
 
 /// Forget every kind in one signal queue. A zero stamp means "not pending" (`takeKinds` exchanges it back to zero).
@@ -330,8 +430,22 @@ const Subscriber = struct {
     /// be a use-after-free. The connection task frees both after `unregister` has returned.
     filter: filter_mod.Filter = filter_mod.Filter.passAll(),
     filter_storage: []const u8 = &.{},
+    /// Whether this connection completed `SUBSCRIBE` and is therefore *listening*: it is in `RootRuntime.subscribers`
+    /// and receives batches. A connection exists from the accept onward, so this flag is what tells a client that is
+    /// still asking from one that is listening for changes (`root status`).
     registered: bool = true,
     alive: bool = true,
+    /// When the connection was accepted, on the daemon's wall clock. Diagnostic only (`root status`).
+    connected_ms: i64 = 0,
+    /// What the client calls itself (`CLIENT_INFO`) and what the kernel says about it. Both are displayed by
+    /// `root status` and neither decides anything: the peer credentials already decided whether it was served.
+    identity: ClientIdentity = .{},
+    peer: PeerInfo = .{},
+    /// The last frame the client sent and how many it has sent. Atomics because the read loop updates them without
+    /// the root lock while a snapshot reads them under it; a frame is proof the client is still there, which is what
+    /// a quiet listener and a dead socket are told apart by.
+    last_frame_ms: std.atomic.Value(i64) = .init(0),
+    frames: std.atomic.Value(u64) = .init(0),
 
     /// Free the filter and the pattern bytes it matches against. Called by the connection task after
     /// `unregister`, which is the point where no broadcast can be holding this subscriber any more.
@@ -572,6 +686,11 @@ pub const RootRuntime = struct {
     socket_path: []const u8 = "",
     claim: ?reaper.Claim = null,
     subscribers: std.ArrayListUnmanaged(*Subscriber) = .empty,
+    /// Every accepted connection, subscribed or not (`connections` below is the task group of the same name). It is a
+    /// superset of `subscribers` and it exists so the diagnostic path can answer "is something attached to this
+    /// root?" — a client that opened the socket and never subscribed is invisible in `subscribers`, and that is
+    /// precisely the case `root status` has to name.
+    attached: std.ArrayListUnmanaged(*Subscriber) = .empty,
     group: std.Io.Group = .init,
     /// The connection tasks, in their own group so a shutdown can cancel a blocked read without cancelling the
     /// accept loop (cancelling an in-flight accept aborts on Windows; a read has no such problem).
@@ -824,11 +943,14 @@ pub const RootRuntime = struct {
         // is closed exactly once, in `connectionTask`'s defer.
         self.lock();
         self.broadcastState();
-        for (self.subscribers.items) |subscriber| {
-            subscriber.alive = false;
-            subscriber.stream.shutdown(io, .both) catch {};
+        // Every connection, not only the subscribed ones: a client that opened a socket and never spoke is still
+        // blocked in a read, and leaving it out would make `connections.await` below wait on a task nothing woke.
+        for (self.attached.items) |connection| {
+            connection.alive = false;
+            connection.stream.shutdown(io, .both) catch {};
         }
         self.subscribers.clearRetainingCapacity();
+        self.attached.clearRetainingCapacity();
         self.machine.clients = 0;
         // The watcher goes before the paths it watches are touched, and before `self` is freed: nightwatch
         // joins its thread here. The metadata arm's reference is handed back in the same step.
@@ -860,6 +982,7 @@ pub const RootRuntime = struct {
         if (self.claim) |*claim| reaper.release(claim, io);
         reaper.removeRootFiles(io, self.arena, self.layout, self.record.id);
         self.subscribers.deinit(self.allocator);
+        self.attached.deinit(self.allocator);
         for (self.app_batches.items) |*batch| batch.deinit(self.allocator);
         self.app_batches.deinit(self.allocator);
         self.pass_arena.deinit();
@@ -871,6 +994,10 @@ pub const RootRuntime = struct {
     /// A root that could not be locked within the caller's budget. `FORMAT.daemon.md` § 4b: an expired budget is
     /// reported as "not yet available", never answered with a torn read.
     pub const Busy = error{Busy};
+
+    /// `sleepNow` without `force` on a root that still has listening clients: the answer names the reason instead of
+    /// stopping a stream somebody is waiting on (`FORMAT.daemon.md` § 2, `root.sleep`).
+    pub const Listening = error{Listening};
 
     /// `forcePass` cannot run because the root is gone or its runtime is already stopped. The caller refuses the
     /// operation that needed the pass; it is not a silent success.
@@ -901,6 +1028,7 @@ pub const RootRuntime = struct {
         defer self.unlock();
         const git_status = self.gitStatus();
         const barrier = self.stageBarrierLocked();
+        const reports = self.connectionReportsLocked(nowMs(self.io));
         return .{
             .id = self.record.id,
             .root = self.root_path,
@@ -908,6 +1036,9 @@ pub const RootRuntime = struct {
             .phase = self.machine.phase,
             .reason = self.machine.reason,
             .clients = self.machine.clients,
+            .connections = @intCast(self.attached.items.len),
+            .connection_reports = reports.items,
+            .connection_reports_len = reports.len,
             .idle_timeout_ms = self.machine.idle_timeout_ms,
             .tick_ms = self.schedulerTickMs(),
             .retention = self.record.retention,
@@ -957,6 +1088,44 @@ pub const RootRuntime = struct {
             .worktree = if (self.git) |location| location.is_gitfile else false,
             .common_dir = if (self.git) |location| location.common_dir else "",
         };
+    }
+
+    /// The live connections, oldest first, capped at `max_connection_reports`. Called with the root's lock held: the
+    /// two counters are atomics, but a list that changes while it is being walked would be a torn answer, and this is
+    /// the one place that must not produce one.
+    const ConnectionReports = struct {
+        items: [max_connection_reports]ConnectionReport = zeroConnectionReports(),
+        len: u8 = 0,
+    };
+
+    fn connectionReportsLocked(self: *RootRuntime, now_ms: i64) ConnectionReports {
+        var reports = ConnectionReports{};
+        for (self.attached.items) |connection| {
+            if (reports.len >= max_connection_reports) break;
+            const last_frame = connection.last_frame_ms.load(.acquire);
+            var report: ConnectionReport = .{
+                .listening = connection.registered,
+                .builder = connection.builder,
+                .stage = connection.stage,
+                .from_batch = connection.from_batch,
+                .connected_for_ms = @max(now_ms - connection.connected_ms, 0),
+                .last_frame_for_ms = if (last_frame == 0) -1 else @max(now_ms - last_frame, 0),
+                .frames = connection.frames.load(.acquire),
+                .client = connection.identity,
+                .peer = connection.peer,
+                .done_through = connection.done_through,
+            };
+            report.filter_include_count = @intCast(@min(connection.filter.include.len, std.math.maxInt(u16)));
+            report.filter_exclude_count = @intCast(@min(connection.filter.exclude.len, std.math.maxInt(u16)));
+            report.filter_include_len = clipPattern(&report.filter_include, connection.filter.include);
+            report.filter_exclude_len = clipPattern(&report.filter_exclude, connection.filter.exclude);
+            for (self.app_batches.items) |batch| {
+                if (batch.owner == connection) report.app_batches += 1;
+            }
+            reports.items[reports.len] = report;
+            reports.len += 1;
+        }
+        return reports;
     }
 
     /// What git is doing to this root, for `root status`. Read on demand from `$GIT_DIR`, which is small (one
@@ -1099,11 +1268,17 @@ pub const RootRuntime = struct {
 
     /// Force a sleep. Batches and the socket stay; only the watching stops — and with it the watcher, which is
     /// the handle this frees.
-    pub fn sleepNow(self: *RootRuntime, now_ms: i64, budget_ms: i64) Busy!void {
+    ///
+    /// **A listening client is a refusal, not an override.** A root with subscribers is watching because somebody is
+    /// listening for changes (`state.Machine.tick` never sleeps it on its own), so a control sleep that ignored them
+    /// would silently stop the stream a client is waiting on. `force` is the deliberate escape hatch, the same shape
+    /// `root remove` uses: the caller has to say so.
+    pub fn sleepNow(self: *RootRuntime, now_ms: i64, budget_ms: i64, force: bool) (Busy || Listening)!void {
         if (!self.lockWithin(budget_ms)) return error.Busy;
         defer self.unlock();
+        if (!force and self.machine.clients > 0) return error.Listening;
         if (self.machine.sleep(now_ms) == .sleep) {
-            self.log("control: asleep", .{});
+            self.log("control: asleep ({d} listener(s), {d} connection(s))", .{ self.machine.clients, self.attached.items.len });
             self.syncWatcherLocked();
             self.broadcastState();
         }
@@ -1188,7 +1363,10 @@ pub const RootRuntime = struct {
 
         switch (self.machine.tick(now_ms)) {
             .sleep => {
-                self.log("idle: asleep after {d} ms without clients", .{self.machine.idle_timeout_ms});
+                // The connection count is in the line on purpose: a root that slept with a client attached must show
+                // that the client was not listening (`connections > clients`), which is the one state the old line
+                // could not describe.
+                self.log("idle: asleep after {d} ms (no listeners, {d} connection(s))", .{ self.machine.idle_timeout_ms, self.attached.items.len });
                 self.syncWatcherLocked();
                 self.broadcastState();
             },
@@ -2788,7 +2966,9 @@ pub const RootRuntime = struct {
             stream.close(io);
             return;
         };
-        subscriber.* = .{ .stream = stream, .from_batch = 0 };
+        // `registered = false` is explicit: the default is the listener shape the tests construct, while this
+        // connection becomes a subscriber only when its `SUBSCRIBE` is accepted.
+        subscriber.* = .{ .stream = stream, .from_batch = 0, .registered = false };
         defer {
             self.unregister(subscriber);
             subscriber.deinitFilter(self.allocator);
@@ -2801,42 +2981,61 @@ pub const RootRuntime = struct {
     /// Read the client's `SUBSCRIBE` frame after the greeting and decode it, including the extended
     /// filter payload (`FORMAT.socket.md` § SUBSCRIBE filter patterns).
     ///
+    /// `CLIENT_INFO` is accepted here, **before** the subscription, because that is where a client sends it: the
+    /// identity is then known before the replay, which is the part that can take a while. The read loop accepts it
+    /// afterwards as well, so a client that sends it late is recorded rather than punished.
+    ///
     /// A payload the protocol cannot read is answered with the protocol's normal `ERROR` (`protocol`,
     /// code 1) and `null` is returned. The decoder is `filter.zig`'s, the same one `server.zig` calls,
     /// so the two socket paths cannot disagree about the layout or about what is malformed. The
     /// `from_batch`/window checks stay with the caller, which knows this root's archive.
     fn readSubscribe(
+        self: *RootRuntime,
         io: std.Io,
         stream: std.Io.net.Stream,
         reader: *std.Io.Reader,
-        allocator: std.mem.Allocator,
+        subscriber: *Subscriber,
     ) !?filter_mod.Subscribe {
-        const prefix = (try readPrefix(io, stream, reader)) orelse return null;
-        if (prefix.kind != .subscribe and prefix.kind != .subscribe_v2 and prefix.kind != .subscribe_v3) {
-            server.refuse(io, stream, .protocol, "expected SUBSCRIBE, SUBSCRIBE_V2 or SUBSCRIBE_V3", .{});
-            return null;
+        while (true) {
+            const prefix = (try readPrefix(io, stream, reader)) orelse return null;
+            if (prefix.kind == .client_info) {
+                const payload = try reader.take(prefix.length);
+                const info = wire.ClientInfo.read(payload) catch {
+                    server.refuse(io, stream, .protocol, "malformed CLIENT_INFO", .{});
+                    return null;
+                };
+                // The connection is already visible to `root status`, so the write goes under the root's lock.
+                self.lock();
+                self.adoptClientInfoLocked(subscriber, info);
+                self.unlock();
+                continue;
+            }
+            if (prefix.kind != .subscribe and prefix.kind != .subscribe_v2 and prefix.kind != .subscribe_v3) {
+                server.refuse(io, stream, .protocol, "expected SUBSCRIBE, SUBSCRIBE_V2 or SUBSCRIBE_V3", .{});
+                return null;
+            }
+            const payload = try reader.take(prefix.length);
+            return (if (prefix.kind == .subscribe_v3)
+                filter_mod.decodeSubscribeV3(self.allocator, payload)
+            else if (prefix.kind == .subscribe_v2)
+                filter_mod.decodeSubscribeV2(self.allocator, payload)
+            else
+                filter_mod.decodeSubscribe(self.allocator, payload)) catch |err| switch (err) {
+                error.TooShort => {
+                    server.refuse(io, stream, .protocol, "SUBSCRIBE payload too short", .{});
+                    return null;
+                },
+                error.Malformed => {
+                    server.refuse(io, stream, .protocol, "malformed SUBSCRIBE filter section", .{});
+                    return null;
+                },
+                error.ReservedFlags => {
+                    server.refuse(io, stream, .protocol, "unknown SUBSCRIBE_V2 flag", .{});
+                    return null;
+                },
+                else => return err,
+            };
         }
-        const payload = try reader.take(prefix.length);
-        return (if (prefix.kind == .subscribe_v3)
-            filter_mod.decodeSubscribeV3(allocator, payload)
-        else if (prefix.kind == .subscribe_v2)
-            filter_mod.decodeSubscribeV2(allocator, payload)
-        else
-            filter_mod.decodeSubscribe(allocator, payload)) catch |err| switch (err) {
-            error.TooShort => {
-                server.refuse(io, stream, .protocol, "SUBSCRIBE payload too short", .{});
-                return null;
-            },
-            error.Malformed => {
-                server.refuse(io, stream, .protocol, "malformed SUBSCRIBE filter section", .{});
-                return null;
-            },
-            error.ReservedFlags => {
-                server.refuse(io, stream, .protocol, "unknown SUBSCRIBE_V2 flag", .{});
-                return null;
-            },
-            else => return err,
-        };
     }
 
     /// Greet, subscribe, replay, and stay: the consumer-facing half of the daemon.
@@ -2845,7 +3044,11 @@ pub const RootRuntime = struct {
         // N3 (§ 4C): the consumer socket is not "anyone who can reach it". A peer whose uid/gid is not this
         // daemon's is answered with the protocol's normal `ERROR` and the connection ends; a platform that cannot
         // report peer credentials answers `unavailable`, and the `0600` socket mode is the control there.
-        switch (socket_security.peerAuthentication(stream)) {
+        //
+        // One kernel query answers both questions — may this peer be served, and who is it — so `root status` can
+        // name the peer without a second syscall (and without a second answer).
+        const peer = socket_security.kernelPeer(stream);
+        switch (socket_security.classify(peer)) {
             .same_user, .unavailable => {},
             .other_user => {
                 server.refuse(io, stream, .protocol, "{s}", .{socket_security.refusal_detail});
@@ -2860,22 +3063,32 @@ pub const RootRuntime = struct {
         var read_buffer: [8192]u8 = undefined;
         var reader = std.Io.net.Stream.Reader.init(stream, io, &read_buffer);
 
-        self.lock();
-        var locked = true;
-        defer if (locked) self.unlock();
-
-        // Simultaneous greeting: both sides send HELLO without waiting for the other (FORMAT.socket.md).
-        const ours = wire.Hello{
-            .protocol = wire.protocol,
-            .entry_size = @intCast(format.entry_size),
-            .hash_algorithm = 0,
-            .role = .server,
-            .capabilities = 0,
-            .generation = self.machine.head_batch,
-            .max_frame_bytes = wire.max_frame,
-        };
+        // **The greeting is the one exchange that must not hold the root's lock.** The peer may take arbitrarily long
+        // to answer, and a client that connects and then never speaks would otherwise hold the lock forever: the
+        // root's scheduler, its passes and every housekeeping call would wait behind one silent socket (observed as
+        // `roots list` reporting the root as busy for as long as the client stayed quiet). So the connection is
+        // registered under a short lock, the greeting is written without it, and the blocking reads run without it;
+        // the subscribe phase below takes the lock again for everything that touches shared state.
         var hello_bytes: [wire.prefix_size + wire.hello_size]u8 = undefined;
-        ours.write(&hello_bytes);
+        const ours = blk: {
+            self.lock();
+            defer self.unlock();
+            // Adopted before the greeting: a client that connects and never speaks is exactly the case `root status`
+            // has to name, so the connection is on the list first and becomes a *listener* when its `SUBSCRIBE` lands.
+            self.registerConnectionLocked(subscriber, nowMs(io), peer);
+            const greeting = wire.Hello{
+                .protocol = wire.protocol,
+                .entry_size = @intCast(format.entry_size),
+                .hash_algorithm = 0,
+                .role = .server,
+                .capabilities = 0,
+                .generation = self.machine.head_batch,
+                .max_frame_bytes = wire.max_frame,
+            };
+            greeting.write(&hello_bytes);
+            break :blk greeting;
+        };
+        // Simultaneous greeting: both sides send HELLO without waiting for the other (FORMAT.socket.md).
         try writeAll(io, stream, &hello_bytes);
 
         const hello_prefix = (try readPrefix(io, stream, &reader.interface)) orelse return;
@@ -2893,7 +3106,13 @@ pub const RootRuntime = struct {
             return;
         }
 
-        const decoded = (try RootRuntime.readSubscribe(io, stream, &reader.interface, self.allocator)) orelse return;
+        const decoded = (try self.readSubscribe(io, stream, &reader.interface, subscriber)) orelse return;
+
+        // Shared state from here on, under the lock: adopting the subscription, the archive checks, the `off` scan,
+        // the registration every broadcast walks and the replay.
+        self.lock();
+        var locked = true;
+        defer if (locked) self.unlock();
         // Adopt the filter before the archive checks: every early return below still runs the
         // connection task's defer, which is what frees it (`Subscriber.deinitFilter`). The storage is
         // allocated from the daemon allocator rather than this connection's arena on purpose — the
@@ -2933,6 +3152,8 @@ pub const RootRuntime = struct {
         // A builder joining at `from_batch` does not claim work it has never seen; the replay below gives it the
         // batches its stage is already allowed to see, and `done_through` starts exactly at that join point.
         subscriber.done_through = from_batch;
+        subscriber.last_frame_ms.store(nowMs(io), .monotonic);
+        _ = subscriber.frames.fetchAdd(1, .monotonic);
         try self.subscribers.append(self.allocator, subscriber);
         subscriber.registered = true;
 
@@ -2963,6 +3184,10 @@ pub const RootRuntime = struct {
             const prefix = reader.interface.takeArray(wire.prefix_size) catch break;
             const frame = wire.readPrefix(prefix) catch break;
             const payload = reader.interface.take(frame.length) catch break;
+            // Any frame proves the client is still there. The age of the last one is what `root status` reports, and
+            // it is how a quiet listener is told from a connection whose peer is gone but not yet noticed.
+            subscriber.last_frame_ms.store(nowMs(io), .monotonic);
+            _ = subscriber.frames.fetchAdd(1, .monotonic);
             switch (frame.kind) {
                 .ping => {
                     if (payload.len != 0) break;
@@ -2980,6 +3205,21 @@ pub const RootRuntime = struct {
                     self.unlock();
                 },
                 .pong => {},
+                .client_info => {
+                    // Sent late (the usual place is before `SUBSCRIBE`, in the handshake): record it, but only the
+                    // first one, so the label keeps describing the connection that was attached.
+                    const info = wire.ClientInfo.read(payload) catch {
+                        server.refuse(io, stream, .protocol, "malformed CLIENT_INFO", .{});
+                        break;
+                    };
+                    self.lock();
+                    if (!subscriber.alive) {
+                        self.unlock();
+                        break;
+                    }
+                    self.adoptClientInfoLocked(subscriber, info);
+                    self.unlock();
+                },
                 .build_started => {
                     const started = wire.BuildStarted.read(payload) catch {
                         server.refuse(io, stream, .protocol, "malformed BUILD_STARTED", .{});
@@ -3085,10 +3325,53 @@ pub const RootRuntime = struct {
         }
     }
 
+    /// Record one accepted connection, before the greeting and the `SUBSCRIBE`. The lock is held; `peer` is the one
+    /// kernel query `serveConnection` already made to decide whether to serve this socket at all.
+    ///
+    /// A failure to grow the diagnostic list is reported in `last_error` and **does not refuse the connection**: a
+    /// client's subscription must never fail because a status field could not be recorded.
+    fn registerConnectionLocked(self: *RootRuntime, subscriber: *Subscriber, now_ms: i64, peer: ?socket_security.Peer) void {
+        subscriber.connected_ms = now_ms;
+        if (peer) |values| {
+            subscriber.peer = .{
+                .uid = values.uid,
+                .gid = values.gid,
+                .pid = if (values.pid == 0) -1 else @intCast(values.pid),
+            };
+        }
+        self.attached.append(self.allocator, subscriber) catch {
+            self.setError("cannot record a connection for `root status`");
+        };
+    }
+
+    /// Record what a client calls itself (`CLIENT_INFO`). The lock is held.
+    ///
+    /// The **first** frame wins: the identity is a label shown in `root status`, and a later one would only make the
+    /// label describe something other than what was attached when it mattered. The bytes are copied into the
+    /// subscriber's fixed buffers, so the frame's payload (and the connection's arena) can die immediately.
+    fn adoptClientInfoLocked(self: *RootRuntime, subscriber: *Subscriber, info: wire.ClientInfo) void {
+        if (subscriber.identity.name_len != 0) return;
+        const name_len: u8 = @intCast(@min(info.name.len, wire.client_info_max_name));
+        const version_len: u8 = @intCast(@min(info.version.len, wire.client_info_max_version));
+        @memcpy(subscriber.identity.name[0..name_len], info.name[0..name_len]);
+        @memcpy(subscriber.identity.version[0..version_len], info.version[0..version_len]);
+        subscriber.identity.name_len = name_len;
+        subscriber.identity.version_len = version_len;
+        subscriber.identity.pid = info.pid;
+        self.log("client: {s} {s} (pid {d})", .{ info.name, info.version, info.pid });
+    }
+
     fn unregister(self: *RootRuntime, subscriber: *Subscriber) void {
         self.lock();
         defer self.unlock();
-        if (!subscriber.registered) return; // already taken out of the list by a failed write
+        // The connection is gone whether or not it ever subscribed, so the record `root status` reads goes first.
+        for (self.attached.items, 0..) |candidate, index| {
+            if (candidate == subscriber) {
+                _ = self.attached.orderedRemove(index);
+                break;
+            }
+        }
+        if (!subscriber.registered) return; // never subscribed, or already taken out by a failed write
         subscriber.registered = false;
         subscriber.alive = false;
         for (self.subscribers.items, 0..) |candidate, index| {
@@ -3512,6 +3795,12 @@ fn readTestBatch(reader: *std.Io.Reader) !ReceivedBatch {
     }
 }
 
+/// A throwaway subscriber for the decode-only tests: `readSubscribe` needs a connection to adopt a `CLIENT_INFO` into,
+/// and these tests send a bare `SUBSCRIBE`, so nothing is copied into it.
+fn bareSubscriber(stream: std.Io.net.Stream) Subscriber {
+    return .{ .stream = stream, .from_batch = 0 };
+}
+
 /// Adopt a decoded `SUBSCRIBE` into a subscriber whose lifetime the test owns.
 fn testSubscriber(stream: std.Io.net.Stream, decoded: filter_mod.Subscribe) Subscriber {
     return .{ .stream = stream, .from_batch = 0, .filter = decoded.filter, .filter_storage = decoded.storage };
@@ -3553,7 +3842,8 @@ test "the extended SUBSCRIBE filters the replay path and counts only sent entrie
 
     var daemon_buffer: [512]u8 = undefined;
     var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
-    const decoded = (try RootRuntime.readSubscribe(io, pair.server_side, &daemon_reader.interface, allocator)) orelse return error.TestUnexpectedResult;
+    var decode_target = bareSubscriber(pair.server_side);
+    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target)) orelse return error.TestUnexpectedResult;
     var subscriber = testSubscriber(pair.server_side, decoded);
     defer subscriber.deinitFilter(allocator);
 
@@ -3602,7 +3892,8 @@ test "exclude wins over include on the live broadcast path" {
 
     var daemon_buffer: [512]u8 = undefined;
     var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
-    const decoded = (try RootRuntime.readSubscribe(io, pair.server_side, &daemon_reader.interface, allocator)) orelse return error.TestUnexpectedResult;
+    var decode_target = bareSubscriber(pair.server_side);
+    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target)) orelse return error.TestUnexpectedResult;
     var subscriber = testSubscriber(pair.server_side, decoded);
     defer subscriber.deinitFilter(allocator);
 
@@ -3652,7 +3943,8 @@ test "the 8-byte SUBSCRIBE still means pass-all, unchanged" {
 
     var daemon_buffer: [512]u8 = undefined;
     var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
-    const decoded = (try RootRuntime.readSubscribe(io, pair.server_side, &daemon_reader.interface, allocator)) orelse return error.TestUnexpectedResult;
+    var decode_target = bareSubscriber(pair.server_side);
+    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target)) orelse return error.TestUnexpectedResult;
     try testing.expect(decoded.filter.isPassAll());
     try testing.expectEqual(@as(u64, 0), decoded.from_batch);
     var subscriber = testSubscriber(pair.server_side, decoded);
@@ -3751,7 +4043,8 @@ test "a stage-1 listener waits for the stage-0 builder, then receives the held b
 
     var server_buffer: [512]u8 = undefined;
     var server_reader = std.Io.net.Stream.Reader.init(builder_pair.server_side, io, &server_buffer);
-    const builder_decoded = (try RootRuntime.readSubscribe(io, builder_pair.server_side, &server_reader.interface, allocator)) orelse return error.TestUnexpectedResult;
+    var builder_decode_target = bareSubscriber(builder_pair.server_side);
+    const builder_decoded = (try runtime.readSubscribe(io, builder_pair.server_side, &server_reader.interface, &builder_decode_target)) orelse return error.TestUnexpectedResult;
     var builder = testSubscriber(builder_pair.server_side, builder_decoded);
     defer builder.deinitFilter(allocator);
     builder.stage = builder_decoded.stage;
@@ -3763,7 +4056,8 @@ test "a stage-1 listener waits for the stage-0 builder, then receives the held b
     try server.writeFrame(io, listener_pair.client, .subscribe_v2, listener_payload);
     var listener_server_buffer: [512]u8 = undefined;
     var listener_server_reader = std.Io.net.Stream.Reader.init(listener_pair.server_side, io, &listener_server_buffer);
-    const listener_decoded = (try RootRuntime.readSubscribe(io, listener_pair.server_side, &listener_server_reader.interface, allocator)) orelse return error.TestUnexpectedResult;
+    var listener_decode_target = bareSubscriber(listener_pair.server_side);
+    const listener_decoded = (try runtime.readSubscribe(io, listener_pair.server_side, &listener_server_reader.interface, &listener_decode_target)) orelse return error.TestUnexpectedResult;
     var listener = testSubscriber(listener_pair.server_side, listener_decoded);
     defer listener.deinitFilter(allocator);
     listener.stage = listener_decoded.stage;
@@ -4236,6 +4530,12 @@ test "a malformed SUBSCRIBE payload is refused with the protocol error, code 1" 
     var pair = try connectTestPair(io, arena, &tmp.sub_path);
     defer closeTestPair(&pair, io);
 
+    // The decoder is the root's (it stores the filter and may adopt a `CLIENT_INFO`), and this test only exercises
+    // the malformed paths, so a runtime over an unused root is enough.
+    var git_registry = gitwatch.Registry.initCounting(io, allocator);
+    defer git_registry.deinit();
+    var runtime = testStreamRuntime(io, allocator, arena, "unused", &git_registry);
+
     var consumer_buffer: [1024]u8 = undefined;
     var consumer = std.Io.net.Stream.Reader.init(pair.client, io, &consumer_buffer);
 
@@ -4255,7 +4555,8 @@ test "a malformed SUBSCRIBE payload is refused with the protocol error, code 1" 
         try server.writeFrame(io, pair.client, .subscribe, payload);
         var daemon_buffer: [512]u8 = undefined;
         var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
-        const decoded = try RootRuntime.readSubscribe(io, pair.server_side, &daemon_reader.interface, allocator);
+        var decode_target = bareSubscriber(pair.server_side);
+        const decoded = try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target);
         try testing.expect(decoded == null);
 
         const refused = try readTestFrame(&consumer.interface);

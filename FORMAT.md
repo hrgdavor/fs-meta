@@ -526,12 +526,14 @@ real change, and applying it is idempotent.
 
 ### 17.6 Retention: a window, and a rotation that only removes the oldest
 
-**The decision.** A batch archive is a **window**, not a history. The writer keeps the newest **32** generations
-(`N = 32`) and removes the rest; the newest generation is always kept, so a configured `N` below 1 is read as 1.
+**The decision.** A batch archive is a **window**, not a history. The writer keeps the newest **128** generations
+(`N = 128`) and removes the rest; the newest generation is always kept, so a configured `N` below 1 is read as 1.
 `N` is a writer setting with the documented default above, not a reader setting: a consumer cannot ask for a
 larger window, because the batches it would name no longer exist. The window is about how long a consumer may be
-away — a tree that publishes once a day covers a month, one that publishes every minute covers about half an
-hour — and the socket (§ 12) is the live consumer that stays inside it.
+away — a tree that publishes once a day covers about four months, one that publishes every minute covers about two
+hours — and the socket (§ 12) is the live consumer that stays inside it. The count is a ceiling on generations, not a
+promise of size: the daemon additionally bounds the archive in bytes (`FORMAT.daemon.md` § 3a), so a large tree may
+retain fewer than `N` batches.
 
 **What "retained" means to a consumer.** A generation is retained when `batches/<id>/` exists. The oldest
 retained batch defines `first`; a consumer arrives with the generation it recorded, `from`, and asks for
@@ -553,7 +555,8 @@ after the batch that describes it. It applies the window as follows:
 
 - it considers only directory names that are exactly eight lowercase hex digits (§ 17.1); anything else in
   `batches/` is foreign and is left alone, except the rotation's own leftovers listed below;
-- it removes the generations older than the newest `N`, **oldest first, one batch at a time**;
+- it removes the generations older than the newest `N`, **oldest first, one batch at a time**, and an additional
+  byte ceiling (`retention.max_bytes`, `FORMAT.daemon.md` § 3a) may remove more before the count is reached;
 - each removal is a rename out of the batch namespace followed by a recursive delete, so a reader sees a batch
   either whole or not at all. A reader must never see a directory whose `files.meta` is already gone but whose
   `files.txt` remains: a `reconcile` that skipped such a batch would silently lose its changes. A crash between

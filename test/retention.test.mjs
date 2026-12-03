@@ -19,10 +19,12 @@ if (!existsSync(binary)) {
   throw new Error(`build the engine first: zig build (expected ${binary})`);
 }
 
-// The documented default (FORMAT.md § 17.6): the newest 32 generations are retained, and the newest is always
+// The documented default (FORMAT.md § 17.6): the newest 128 generations are retained, and the newest is always
 // kept. Publishing two generations beyond the window must therefore drop exactly the oldest two — a change to the
 // default is a change to the format document first, and this test should fail until both are updated together.
-const KEEP = 32;
+// 130 tiny refreshes cost a few seconds on a scratch tree; the per-test timeout is raised below rather than
+// shrinking the window, because the window itself is what is under test.
+const KEEP = 128;
 const PUBLISHED = KEEP + 2;
 const OLDEST_RETAINED = PUBLISHED - KEEP + 1; // generation 3
 const DROPPED = OLDEST_RETAINED - 1; // generations 1 and 2
@@ -103,7 +105,7 @@ describe('the retention window (FORMAT.md § 17.6)', () => {
     expect(batches).not.toContain(batchId(1));
     expect(batches).not.toContain(batchId(DROPPED));
     expect(batches[0]).toBe(batchId(OLDEST_RETAINED));
-  });
+  }, 120_000);
 
   test('a consumer older than the oldest retained batch is told batch-too-old, not given a shortened answer', () => {
     const root = publishedTree();
@@ -125,5 +127,5 @@ describe('the retention window (FORMAT.md § 17.6)', () => {
     expect(oldest.code).toBe(0);
     expect(oldest.stdout).not.toContain('batch-');
     expect(oldest.stdout).toMatch(/\d+ names/);
-  });
+  }, 120_000);
 });

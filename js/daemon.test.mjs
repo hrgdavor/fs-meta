@@ -40,6 +40,11 @@ import {
   appBatchStartPayload,
   appBatchFilePayload,
   appBatchEndPayload,
+  clientInfoPayload,
+  defaultClientPid,
+  supportsClientInfo,
+  CLIENT_INFO_MAX_NAME,
+  CLIENT_NAME,
   StageClient,
 } from './daemon.mjs';
 import { publish, scanTree } from './fsmeta.mjs';
@@ -114,10 +119,11 @@ function includePatterns(payload) {
  * A fake daemon. `onSubscribe(socket, payload)` runs after the client's
  * SUBSCRIBE; `generation` is the head named in the HELLO.
  */
-async function fakeDaemon({ generation = 0n, onSubscribe }) {
+async function fakeDaemon({ generation = 0n, protocol = undefined, onSubscribe = () => {} }) {
   const path = socketPath('daemon');
   const subscribes = [];
   const control = [];
+  const clientInfos = [];
   const server = createServer((socket) => {
     let buffered = Buffer.alloc(0);
     let greeted = false;
@@ -132,7 +138,9 @@ async function fakeDaemon({ generation = 0n, onSubscribe }) {
 
         if (kind === KIND.HELLO && !greeted) {
           greeted = true;
-          socket.write(frame(KIND.HELLO, helloPayload({ role: 0, generation })));
+          socket.write(frame(KIND.HELLO, helloPayload({ role: 0, generation, protocol })));
+        } else if (kind === KIND.CLIENT_INFO) {
+          clientInfos.push(payload);
         } else if (kind === KIND.SUBSCRIBE) {
           subscribes.push(payload);
           onSubscribe(socket, payload);
@@ -157,6 +165,7 @@ async function fakeDaemon({ generation = 0n, onSubscribe }) {
     path,
     subscribes,
     control,
+    clientInfos,
     close: () => new Promise((resolveListener) => server.close(resolveListener)),
   };
 }
@@ -277,6 +286,64 @@ describe('frames', () => {
     end.writeUInt8(0, 42);
     assert.equal(parseStageBatchEnd(end).added, 2n);
     assert.equal(parseStageBatchEnd(end).status, 0);
+  });
+
+  test('CLIENT_INFO carries a pid and two bounded strings', () => {
+    const payload = clientInfoPayload({ pid: 4321, name: 'fsmeta-cli', version: '1.2.3' });
+    assert.equal(payload.readUInt32LE(0), 4321);
+    const nameLength = payload.readUInt16LE(4);
+    assert.equal(payload.subarray(6, 6 + nameLength).toString('utf8'), 'fsmeta-cli');
+    const versionAt = 6 + nameLength;
+    const versionLength = payload.readUInt16LE(versionAt);
+    assert.equal(payload.subarray(versionAt + 2, versionAt + 2 + versionLength).toString('utf8'), '1.2.3');
+
+    // A label that does not fit is cut, never refused: the identity must not be the reason a subscription fails.
+    const long = clientInfoPayload({ name: 'x'.repeat(200) });
+    assert.equal(long.readUInt16LE(4), CLIENT_INFO_MAX_NAME);
+
+    // The default identity names this library and this process, so an unconfigured client is still attributable.
+    const byDefault = clientInfoPayload();
+    assert.equal(byDefault.readUInt32LE(0), defaultClientPid());
+    assert.equal(byDefault.subarray(6, 6 + byDefault.readUInt16LE(4)).toString('utf8'), CLIENT_NAME);
+
+    // The gate is the *server's* minor: 0x0107 has no CLIENT_INFO, and a different major is a different protocol.
+    assert.equal(supportsClientInfo(0x0108), true);
+    assert.equal(supportsClientInfo(0x010a), true);
+    assert.equal(supportsClientInfo(0x0107), false);
+    assert.equal(supportsClientInfo(0x0208), false);
+  });
+
+  test('StageClient names itself only to a daemon that can read CLIENT_INFO', async () => {
+    const modern = await fakeDaemon({ generation: 0n });
+    const named = await StageClient.connect(modern.path, {
+      fromBatch: 0n,
+      client: { name: 'jcodebuddy-watch', version: '0.4.2', pid: 999 },
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(modern.clientInfos.length, 1);
+      const info = modern.clientInfos[0];
+      assert.equal(info.readUInt32LE(0), 999);
+      const nameLength = info.readUInt16LE(4);
+      assert.equal(info.subarray(6, 6 + nameLength).toString('utf8'), 'jcodebuddy-watch');
+      const versionAt = 6 + nameLength;
+      const versionLength = info.readUInt16LE(versionAt);
+      assert.equal(info.subarray(versionAt + 2, versionAt + 2 + versionLength).toString('utf8'), '0.4.2');
+    } finally {
+      named.close();
+      await modern.close();
+    }
+
+    // A 0x0107 daemon does not get the frame: it would end the connection on a kind it does not know.
+    const old = await fakeDaemon({ generation: 0n, protocol: 0x0107 });
+    const silent = await StageClient.connect(old.path, { fromBatch: 0n });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(old.clientInfos.length, 0);
+    } finally {
+      silent.close();
+      await old.close();
+    }
   });
 
   test('StageClient consumes STAGE_READY and the stage batch, and sends BUILD_*', async () => {

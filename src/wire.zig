@@ -25,14 +25,16 @@ const format = @import("format.zig");
 /// barrier (`SUBSCRIBE_V2`, `BUILD_STARTED`, `BUILD_DONE`, `STAGE_READY`), `0x0104` adds the streamed stage batch
 /// (`STAGE_BATCH_START`, `STAGE_CHANGE_ENTRY`, `STAGE_BATCH_END`), `0x0105` adds `SUBSCRIBE_V3` with its
 /// `from_stage_batch` replay cursor, `0x0106` adds the app-published batch frames (§ APP_BATCHES) so a builder
-/// can report its own output without the daemon scanning the whole stage folder, and `0x0107` lets such a batch
+/// can report its own output without the daemon scanning the whole stage folder, `0x0107` lets such a batch
 /// supply each file's content hash, size and mtime (`app_batch_flag_hash`) instead of making the daemon read every
-/// generated file again. There are no deployed
+/// generated file again, and `0x0108` adds `CLIENT_INFO` (§ CLIENT_INFO), the optional frame in which a client says
+/// what it is. There are no deployed
 /// clients, so the minor bump is the whole compatibility story: every implementation is updated together, and no
 /// capability bit gate is carried for a population of zero. A `0x0100` peer is still accepted — `checkHello` compares
-/// majors — but it will not understand `0x09`, `0x0A` or `0x0B`–`0x15`, which is why the daemon speaks `0x0107` and
-/// the document says so. `fsmeta serve` announces the same version and simply never emits the daemon-only frames.
-pub const protocol: u16 = 0x0107;
+/// majors — but it will not understand `0x09`, `0x0A`, `0x0B`–`0x15` or `0x16`, which is why the daemon speaks
+/// `0x0108` and the document says so. `fsmeta serve` announces the same version and simply never emits the
+/// daemon-only frames.
+pub const protocol: u16 = 0x0108;
 
 /// The prefix is 8 bytes: `u16 kind`, `u16 flags`, `u32 length`.
 pub const prefix_size = 8;
@@ -84,6 +86,8 @@ pub const Kind = enum(u16) {
     app_batch_file = 0x14,
     /// An app closes its batch; the daemon publishes the buffered files as a stage batch (protocol `0x0106`).
     app_batch_end = 0x15,
+    /// What the client calls itself (protocol `0x0108`). Client to server, optional, before `SUBSCRIBE`.
+    client_info = 0x16,
 
     pub fn fromInt(value: u16) ?Kind {
         return switch (value) {
@@ -108,6 +112,7 @@ pub const Kind = enum(u16) {
             0x13 => .app_batch_start,
             0x14 => .app_batch_file,
             0x15 => .app_batch_end,
+            0x16 => .client_info,
             else => null,
         };
     }
@@ -135,6 +140,7 @@ pub const ReadError = error{
     InvalidGitEvent,
     InvalidBuild,
     InvalidAppBatch,
+    InvalidClientInfo,
 };
 
 /// Write the 8-byte prefix for a payload of `length` bytes.
@@ -657,6 +663,69 @@ pub const AppBatchEnd = struct {
     }
 };
 
+// ---------------------------------------------------------------- the client's identity
+
+/// `CLIENT_INFO`'s fixed header: `u32 pid`, `u16 name_len`, then the name bytes, then `u16 version_len` and the
+/// version bytes.
+pub const client_info_header_size = 6;
+
+/// The longest name and version a `CLIENT_INFO` may carry. A name is a program's short name
+/// (`jcodebuddy-watch`, `fsmeta-cli`) and a version is its own version string; both are shown in `root status`, so
+/// they are bounded rather than trusted.
+pub const client_info_max_name = 64;
+pub const client_info_max_version = 32;
+
+/// `CLIENT_INFO` (kind `0x16`, protocol `0x0108`), client to server, **optional**: what the client calls itself.
+///
+/// The kernel cannot answer "which program is this" on every platform — Windows `AF_UNIX` answers nothing at all —
+/// so the identity is the client's own claim. It is **diagnostic**: the daemon displays it and never makes a policy
+/// decision from it (the peer credentials and the socket mode remain the trust boundary).
+///
+/// A client sends it only when the server's `HELLO` announces at least `0x0108` (its own minor is not the test — an
+/// old daemon would end the connection on an unknown kind), immediately after its own `HELLO` and before
+/// `SUBSCRIBE`, so the identity is known before a slow replay starts. The daemon records the **first** frame it reads
+/// and ignores later ones; a client that does not send it is simply anonymous.
+pub const ClientInfo = struct {
+    /// The client's own process id, `0` when it has none to report.
+    pid: u32 = 0,
+    name: []const u8,
+    version: []const u8 = "",
+
+    pub fn payloadSize(self: ClientInfo) usize {
+        return client_info_header_size + self.name.len + 2 + self.version.len;
+    }
+
+    pub fn write(self: ClientInfo, out: []u8) void {
+        std.debug.assert(out.len == prefix_size + self.payloadSize());
+        writePrefix(out[0..prefix_size], .client_info, 0, @intCast(self.payloadSize()));
+        const body = out[prefix_size..];
+        std.mem.writeInt(u32, body[0..4], self.pid, .little);
+        std.mem.writeInt(u16, body[4..6], @intCast(self.name.len), .little);
+        @memcpy(body[client_info_header_size..][0..self.name.len], self.name);
+        const after_name = client_info_header_size + self.name.len;
+        std.mem.writeInt(u16, body[after_name..][0..2], @intCast(self.version.len), .little);
+        @memcpy(body[after_name + 2 ..][0..self.version.len], self.version);
+    }
+
+    /// Decode one payload. `name` and `version` borrow from `payload`; a caller that keeps them copies them.
+    pub fn read(payload: []const u8) ReadError!ClientInfo {
+        if (payload.len < client_info_header_size + 2) return error.LengthMismatch;
+        const name_length = std.mem.readInt(u16, payload[4..6], .little);
+        // A nameless `CLIENT_INFO` says nothing, so it is malformed rather than a silent no-op.
+        if (name_length == 0 or name_length > client_info_max_name) return error.InvalidClientInfo;
+        const after_name = client_info_header_size + name_length;
+        if (payload.len < after_name + 2) return error.LengthMismatch;
+        const version_length = std.mem.readInt(u16, payload[after_name..][0..2], .little);
+        if (version_length > client_info_max_version) return error.InvalidClientInfo;
+        if (payload.len != after_name + 2 + version_length) return error.LengthMismatch;
+        return .{
+            .pid = std.mem.readInt(u32, payload[0..4], .little),
+            .name = payload[client_info_header_size..][0..name_length],
+            .version = payload[after_name + 2 ..][0..version_length],
+        };
+    }
+};
+
 // ---------------------------------------------------------------- the handshake
 
 pub const Role = enum(u8) { server = 0, client = 1 };
@@ -992,6 +1061,50 @@ test "the app batch frames round-trip, and malformed batches are refused" {
     var bad_status = end_bytes[prefix_size..];
     bad_status[8] = 3;
     try testing.expectError(error.InvalidAppBatch, AppBatchEnd.read(bad_status));
+}
+
+test "a client info frame round-trips, and its two strings are bounded" {
+    const name = "fsmeta-cli";
+    const version = "1.2.3";
+    const payload_size = client_info_header_size + name.len + 2 + version.len;
+    var bytes: [prefix_size + payload_size]u8 = undefined;
+    const info = ClientInfo{ .pid = 4321, .name = name, .version = version };
+    try testing.expectEqual(payload_size, info.payloadSize());
+    info.write(&bytes);
+    const prefix = try readPrefix(bytes[0..prefix_size]);
+    try testing.expectEqual(Kind.client_info, prefix.kind);
+    try testing.expectEqual(@as(u32, payload_size), prefix.length);
+    const read_back = try ClientInfo.read(bytes[prefix_size..]);
+    try testing.expectEqual(@as(u32, 4321), read_back.pid);
+    try testing.expectEqualStrings(name, read_back.name);
+    try testing.expectEqualStrings(version, read_back.version);
+
+    // The version is optional: a client without one sends an empty string, not a shorter frame.
+    const bare_size = client_info_header_size + 3 + 2;
+    var without_version: [prefix_size + bare_size]u8 = undefined;
+    (ClientInfo{ .name = "app" }).write(&without_version);
+    const bare = try ClientInfo.read(without_version[prefix_size..]);
+    try testing.expectEqualStrings("app", bare.name);
+    try testing.expectEqualStrings("", bare.version);
+    try testing.expectEqual(@as(u32, 0), bare.pid);
+
+    // A nameless frame says nothing, so it is malformed; a length past its cap is refused rather than truncated.
+    var nameless: [bare_size]u8 = undefined;
+    @memcpy(&nameless, without_version[prefix_size..]);
+    std.mem.writeInt(u16, nameless[4..6], 0, .little);
+    try testing.expectError(error.InvalidClientInfo, ClientInfo.read(&nameless));
+
+    var long_name: [client_info_header_size + 2]u8 = undefined;
+    std.mem.writeInt(u32, long_name[0..4], 0, .little);
+    std.mem.writeInt(u16, long_name[4..6], client_info_max_name + 1, .little);
+    try testing.expectError(error.InvalidClientInfo, ClientInfo.read(&long_name));
+
+    // A payload one byte short of what its own lengths claim is a refusal, never a truncated read — and the same
+    // holds for a length that disagrees with the frame at all.
+    var truncated: [prefix_size + payload_size - 1]u8 = undefined;
+    @memcpy(&truncated, bytes[0 .. prefix_size + payload_size - 1]);
+    try testing.expectError(error.LengthMismatch, ClientInfo.read(truncated[prefix_size..]));
+    try testing.expectError(error.LengthMismatch, ClientInfo.read(bytes[prefix_size..][0..4]));
 }
 
 test "a git event is exactly twenty bytes, and a worktree event is the only variable one" {
