@@ -41,6 +41,7 @@ const ignores = @import("../ignores.zig");
 const nesting = @import("../nesting.zig");
 const seed = @import("../seed.zig");
 const wire = @import("../wire.zig");
+const query_exec = @import("../query_exec.zig");
 const safe_dir = @import("../safe_dir.zig");
 const socket_security = @import("../socket_security.zig");
 
@@ -579,6 +580,9 @@ pub const Host = struct {
             .root_add => {
                 try self.addRoot(request, writer);
             },
+            .query_match, .query_find, .query_changed, .query_reconcile => {
+                try self.queryLocked(request, writer);
+            },
             .daemon_shutdown => {
                 try control.beginOk(writer);
                 try control.stringField(writer, "message", "stopping");
@@ -1095,6 +1099,88 @@ pub const Host = struct {
         try control.finish(writer);
     }
 
+    /// `query.match|find|changed|reconcile` (`FORMAT.daemon.md` § 4d): one CLI query against the root's on-disk trio,
+    /// answered with the CLI's own JSON document.
+    ///
+    /// The document is written **compactly**: this protocol is one JSON line per reply and the CLI's document is
+    /// pretty-printed. Inter-token newlines are whitespace, and a JSON string can never contain a raw newline (the
+    /// writers escape it as `\n`), so dropping them changes no value and keeps the reply one line.
+    fn queryLocked(self: *Host, request: control.Request, writer: *std.Io.Writer) !void {
+        const target = request.root orelse {
+            try refuse(writer, control.Exit.failure, "this command needs \"root\": an id or a root path");
+            return;
+        };
+        // The path is copied under the mutex and the query then runs without it: a query reads the trio from disk and
+        // must not hold the housekeeping lock for its whole duration.
+        self.roots_mutex.lockUncancelable(self.io);
+        const index: ?usize = self.findRootLocked(target);
+        const copied: ?[]const u8 = if (index) |found| self.roots.items[found].record.root else null;
+        self.roots_mutex.unlock(self.io);
+        const root = copied orelse {
+            const message = try std.fmt.allocPrint(self.arena, "no such root: {s}", .{target});
+            try refuse(writer, control.Exit.no_such_root, message);
+            return;
+        };
+
+        const command: query_exec.Command = switch (request.cmd) {
+            .query_match, .query_find => .match,
+            .query_changed => .changed,
+            .query_reconcile => .reconcile,
+            else => unreachable,
+        };
+        const now_ns: u64 = blk: {
+            const nanos = std.Io.Clock.real.now(self.io).nanoseconds;
+            break :blk if (nanos <= 0) 0 else @intCast(nanos);
+        };
+        const outcome = query_exec.execute(self.arena, self.io, root, .{
+            .command = command,
+            .pattern = request.pattern orelse "",
+            .since = request.since orelse "",
+            .from = request.from orelse 0,
+            .to = request.to orelse 0,
+            .include = request.include,
+            .exclude = request.exclude,
+        }, .{ .json = true, .paths_only = request.cmd == .query_find }, now_ns) catch |err| switch (err) {
+            error.NoTrio => {
+                const message = try std.fmt.allocPrint(self.arena, "no trio under {s} yet; a pass has to publish first", .{root});
+                try refuse(writer, control.Exit.failure, message);
+                return;
+            },
+            error.InvalidTrio => {
+                const message = try std.fmt.allocPrint(self.arena, "the trio under {s} does not validate; run fsmeta verify", .{root});
+                try refuse(writer, control.Exit.failure, message);
+                return;
+            },
+            error.InvalidSince => {
+                try refuse(writer, control.Exit.failure, "invalid since timestamp");
+                return;
+            },
+            error.InvalidRequest => {
+                try refuse(writer, control.Exit.failure, "invalid query arguments");
+                return;
+            },
+            else => return err,
+        };
+
+        const answer = switch (outcome) {
+            .refused => |refusal| {
+                // The CLI's own sentence, so a script recognises the refusal by the word it already knows.
+                const message = switch (refusal.code) {
+                    .batch_too_old => try std.fmt.allocPrint(self.arena, "batch-too-old: batches start at {d}, so generation {d} cannot be reconciled from", .{ refusal.first, refusal.from }),
+                    .batch_gap => try std.fmt.allocPrint(self.arena, "batch-gap: no batch {d}; the archive holds {d}..{d}", .{ refusal.to, refusal.first, refusal.last }),
+                };
+                try refuse(writer, control.Exit.failure, message);
+                return;
+            },
+            .answer => |value| value,
+        };
+
+        try control.beginOk(writer);
+        try writer.writeAll(",\"result\":");
+        try writeCompactJson(writer, answer.json orelse "[]");
+        try control.finish(writer);
+    }
+
     fn removeRootLocked(self: *Host, index: usize, request: control.Request, writer: *std.Io.Writer) !void {
         const io = self.io;
         const runtime = self.roots.items[index];
@@ -1314,6 +1400,15 @@ pub fn writeUnavailable(writer: *std.Io.Writer, id: []const u8, root: []const u8
 fn refuseBusy(writer: *std.Io.Writer, allocator: std.mem.Allocator, id_or_path: []const u8) !void {
     const message = try std.fmt.allocPrint(allocator, "{s} is busy (a pass or a client write holds it); this is not available yet, try again", .{id_or_path});
     try refuse(writer, control.Exit.refused, message);
+}
+
+/// Copy a JSON document into a control reply without its newlines: the reply is one line, JSON does not care about
+/// inter-token whitespace, and a raw newline cannot occur inside a JSON string (the writers escape it).
+fn writeCompactJson(writer: *std.Io.Writer, document: []const u8) !void {
+    for (document) |byte| {
+        if (byte == '\n') continue;
+        try writer.writeByte(byte);
+    }
 }
 
 /// What a root object includes beyond the counts.

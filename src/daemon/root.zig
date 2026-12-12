@@ -2995,9 +2995,23 @@ pub const RootRuntime = struct {
         stream: std.Io.net.Stream,
         reader: *std.Io.Reader,
         subscriber: *Subscriber,
+        arena: std.mem.Allocator,
     ) !?filter_mod.Subscribe {
         while (true) {
             const prefix = (try readPrefix(io, stream, reader)) orelse return null;
+            // A `QUERY` replaces `SUBSCRIBE` on its own connection (`FORMAT.socket.md` § QUERIES): it answers from the
+            // trio on disk and the connection ends. It deliberately does **not** wake a sleeping root — the answer is
+            // the last published generation, exactly what the CLI would print; a client that needs the tree as it is
+            // now subscribes (which wakes it) or asks for a control `wake` first.
+            if (prefix.kind == .query) {
+                const payload = try reader.take(prefix.length);
+                const request = wire.Query.read(payload) catch {
+                    server.refuse(io, stream, .protocol, "malformed QUERY", .{});
+                    return null;
+                };
+                server.serveQuery(io, arena, stream, self.root_path, request, @intCast(@max(nowMs(io), 0))) catch {};
+                return null;
+            }
             if (prefix.kind == .client_info) {
                 const payload = try reader.take(prefix.length);
                 const info = wire.ClientInfo.read(payload) catch {
@@ -3106,7 +3120,7 @@ pub const RootRuntime = struct {
             return;
         }
 
-        const decoded = (try self.readSubscribe(io, stream, &reader.interface, subscriber)) orelse return;
+        const decoded = (try self.readSubscribe(io, stream, &reader.interface, subscriber, arena)) orelse return;
 
         // Shared state from here on, under the lock: adopting the subscription, the archive checks, the `off` scan,
         // the registration every broadcast walks and the replay.
@@ -3843,7 +3857,7 @@ test "the extended SUBSCRIBE filters the replay path and counts only sent entrie
     var daemon_buffer: [512]u8 = undefined;
     var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
     var decode_target = bareSubscriber(pair.server_side);
-    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target)) orelse return error.TestUnexpectedResult;
+    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target, arena)) orelse return error.TestUnexpectedResult;
     var subscriber = testSubscriber(pair.server_side, decoded);
     defer subscriber.deinitFilter(allocator);
 
@@ -3893,7 +3907,7 @@ test "exclude wins over include on the live broadcast path" {
     var daemon_buffer: [512]u8 = undefined;
     var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
     var decode_target = bareSubscriber(pair.server_side);
-    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target)) orelse return error.TestUnexpectedResult;
+    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target, arena)) orelse return error.TestUnexpectedResult;
     var subscriber = testSubscriber(pair.server_side, decoded);
     defer subscriber.deinitFilter(allocator);
 
@@ -3944,7 +3958,7 @@ test "the 8-byte SUBSCRIBE still means pass-all, unchanged" {
     var daemon_buffer: [512]u8 = undefined;
     var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
     var decode_target = bareSubscriber(pair.server_side);
-    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target)) orelse return error.TestUnexpectedResult;
+    const decoded = (try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target, arena)) orelse return error.TestUnexpectedResult;
     try testing.expect(decoded.filter.isPassAll());
     try testing.expectEqual(@as(u64, 0), decoded.from_batch);
     var subscriber = testSubscriber(pair.server_side, decoded);
@@ -4044,7 +4058,7 @@ test "a stage-1 listener waits for the stage-0 builder, then receives the held b
     var server_buffer: [512]u8 = undefined;
     var server_reader = std.Io.net.Stream.Reader.init(builder_pair.server_side, io, &server_buffer);
     var builder_decode_target = bareSubscriber(builder_pair.server_side);
-    const builder_decoded = (try runtime.readSubscribe(io, builder_pair.server_side, &server_reader.interface, &builder_decode_target)) orelse return error.TestUnexpectedResult;
+    const builder_decoded = (try runtime.readSubscribe(io, builder_pair.server_side, &server_reader.interface, &builder_decode_target, arena)) orelse return error.TestUnexpectedResult;
     var builder = testSubscriber(builder_pair.server_side, builder_decoded);
     defer builder.deinitFilter(allocator);
     builder.stage = builder_decoded.stage;
@@ -4057,7 +4071,7 @@ test "a stage-1 listener waits for the stage-0 builder, then receives the held b
     var listener_server_buffer: [512]u8 = undefined;
     var listener_server_reader = std.Io.net.Stream.Reader.init(listener_pair.server_side, io, &listener_server_buffer);
     var listener_decode_target = bareSubscriber(listener_pair.server_side);
-    const listener_decoded = (try runtime.readSubscribe(io, listener_pair.server_side, &listener_server_reader.interface, &listener_decode_target)) orelse return error.TestUnexpectedResult;
+    const listener_decoded = (try runtime.readSubscribe(io, listener_pair.server_side, &listener_server_reader.interface, &listener_decode_target, arena)) orelse return error.TestUnexpectedResult;
     var listener = testSubscriber(listener_pair.server_side, listener_decoded);
     defer listener.deinitFilter(allocator);
     listener.stage = listener_decoded.stage;
@@ -4556,7 +4570,7 @@ test "a malformed SUBSCRIBE payload is refused with the protocol error, code 1" 
         var daemon_buffer: [512]u8 = undefined;
         var daemon_reader = std.Io.net.Stream.Reader.init(pair.server_side, io, &daemon_buffer);
         var decode_target = bareSubscriber(pair.server_side);
-        const decoded = try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target);
+        const decoded = try runtime.readSubscribe(io, pair.server_side, &daemon_reader.interface, &decode_target, arena);
         try testing.expect(decoded == null);
 
         const refused = try readTestFrame(&consumer.interface);

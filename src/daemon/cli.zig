@@ -1122,9 +1122,12 @@ fn request(io: std.Io, arena: std.mem.Allocator, layout: paths.Layout, line: []c
     writer.interface.writeByte('\n') catch return null;
     writer.interface.flush() catch return null;
 
-    const buffer = try arena.alloc(u8, 256 * 1024);
+    const buffer = try arena.alloc(u8, 8 * 1024 * 1024);
     var reader = std.Io.net.Stream.Reader.init(stream, io, buffer);
-    const reply_line = reader.interface.takeDelimiterExclusive('\n') catch return null;
+    const reply_line = reader.interface.takeDelimiterExclusive('\n') catch |err| {
+        printError(io, "the daemon's reply could not be read ({s}); an answer over 8 MiB needs the socket channel\n", .{@errorName(err)});
+        std.process.exit(control.Exit.failure);
+    };
 
     const document = std.json.parseFromSlice(std.json.Value, arena, reply_line, .{}) catch |err| {
         printError(io, "the daemon's reply is not JSON ({s})\n", .{@errorName(err)});

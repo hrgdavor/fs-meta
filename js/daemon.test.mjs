@@ -46,6 +46,14 @@ import {
   CLIENT_INFO_MAX_NAME,
   CLIENT_NAME,
   StageClient,
+  queryPayload,
+  querySocket,
+  queryMatch,
+  queryFind,
+  queryChanged,
+  queryReconcile,
+  PROTOCOL,
+  PROTOCOL_QUERY,
 } from './daemon.mjs';
 import { publish, scanTree } from './fsmeta.mjs';
 
@@ -101,6 +109,17 @@ function errorFrame(code, detail) {
   return frame(KIND.ERROR, payload);
 }
 
+/** The 40-byte `QUERY_END` payload: the count, the three split counts and the generation. */
+function queryEnd(count, added, changed, deleted, generation) {
+  const payload = Buffer.alloc(40);
+  payload.writeBigUInt64LE(BigInt(count), 0);
+  payload.writeBigUInt64LE(BigInt(added), 8);
+  payload.writeBigUInt64LE(BigInt(changed), 16);
+  payload.writeBigUInt64LE(BigInt(deleted), 24);
+  payload.writeBigUInt64LE(BigInt(generation), 32);
+  return payload;
+}
+
 /** The include patterns of a SUBSCRIBE payload. */
 function includePatterns(payload) {
   const count = payload.readUInt16LE(8);
@@ -117,11 +136,14 @@ function includePatterns(payload) {
 
 /**
  * A fake daemon. `onSubscribe(socket, payload)` runs after the client's
- * SUBSCRIBE; `generation` is the head named in the HELLO.
+ * SUBSCRIBE; `onQuery(socket, payload)` after its QUERY; `generation` is the
+ * head named in the HELLO.
  */
-async function fakeDaemon({ generation = 0n, protocol = undefined, onSubscribe = () => {} }) {
+async function fakeDaemon({ generation = 0n, protocol = undefined, onSubscribe = () => {}, onQuery = () => {} }) {
   const path = socketPath('daemon');
   const subscribes = [];
+  const queries = [];
+  const hellos = [];
   const control = [];
   const clientInfos = [];
   const server = createServer((socket) => {
@@ -138,6 +160,7 @@ async function fakeDaemon({ generation = 0n, protocol = undefined, onSubscribe =
 
         if (kind === KIND.HELLO && !greeted) {
           greeted = true;
+          hellos.push(payload);
           socket.write(frame(KIND.HELLO, helloPayload({ role: 0, generation, protocol })));
         } else if (kind === KIND.CLIENT_INFO) {
           clientInfos.push(payload);
@@ -147,6 +170,9 @@ async function fakeDaemon({ generation = 0n, protocol = undefined, onSubscribe =
         } else if (kind === KIND.SUBSCRIBE_V3) {
           subscribes.push(payload);
           onSubscribe(socket, payload, kind);
+        } else if (kind === KIND.QUERY) {
+          queries.push(payload);
+          onQuery(socket, payload);
         } else if (kind === KIND.BUILD_STARTED || kind === KIND.BUILD_DONE ||
           kind === KIND.APP_BATCH_START || kind === KIND.APP_BATCH_FILE || kind === KIND.APP_BATCH_END) {
           control.push({ kind, payload });
@@ -164,6 +190,8 @@ async function fakeDaemon({ generation = 0n, protocol = undefined, onSubscribe =
   return {
     path,
     subscribes,
+    queries,
+    hellos,
     control,
     clientInfos,
     close: () => new Promise((resolveListener) => server.close(resolveListener)),
@@ -462,6 +490,216 @@ describe('frames', () => {
       flags: CHANGE_CHANGED | 0x02,
     });
     assert.throws(() => parseEntry(Buffer.alloc(10)), /short CHANGE_ENTRY/);
+  });
+
+  test('QUERY carries the command, flags, strings and the reconcile filter', () => {
+    // The wire contract moved to 0x0109 when QUERY arrived; the client's own greeting must say so.
+    assert.equal(PROTOCOL, 0x0109);
+    assert.equal(PROTOCOL_QUERY, 0x0109);
+
+    const match = queryPayload({ command: 0, pattern: '*.md', since: '1h', json: true });
+    assert.equal(match.length, 24 + 4 + 2);
+    assert.equal(match.readUInt8(0), 0);
+    assert.equal(match.readUInt8(1), 1); // json
+    assert.equal(match.readUInt16LE(2), 4);
+    assert.equal(match.readUInt16LE(4), 2);
+    assert.equal(match.readUInt16LE(6), 0); // reserved
+    assert.equal(match.readBigUInt64LE(8), 0n);
+    assert.equal(match.readBigUInt64LE(16), 0n);
+    assert.equal(match.subarray(24, 28).toString('utf8'), '*.md');
+    assert.equal(match.subarray(28).toString('utf8'), '1h');
+
+    const find = queryPayload({ command: 0, pattern: '**/*.ts', pathsOnly: true });
+    assert.equal(find.readUInt8(1), 2); // paths_only
+
+    const changed = queryPayload({ command: 1, since: '2d' });
+    assert.equal(changed.readUInt8(0), 1);
+    assert.equal(changed.readUInt16LE(2), 0);
+    assert.equal(changed.subarray(24).toString('utf8'), '2d');
+
+    const reconcile = queryPayload({ command: 2, from: 7n, to: 9n, include: ['src/**'], exclude: ['*.tmp'] });
+    assert.equal(reconcile.readUInt8(0), 2);
+    assert.equal(reconcile.readBigUInt64LE(8), 7n);
+    assert.equal(reconcile.readBigUInt64LE(16), 9n);
+    assert.equal(reconcile.readUInt16LE(24), 1);
+    assert.equal(reconcile.readUInt16LE(26), 6);
+    assert.equal(reconcile.subarray(28, 34).toString('utf8'), 'src/**');
+    assert.equal(reconcile.readUInt16LE(34), 1);
+    assert.equal(reconcile.readUInt16LE(36), 5);
+    assert.equal(reconcile.subarray(38).toString('utf8'), '*.tmp');
+
+    // A reconcile with no patterns omits the section: empty is the pass-all form.
+    assert.equal(queryPayload({ command: 2 }).length, 24);
+
+    // The server's refusals are caught before a frame goes out, so a misuse is a clear local error.
+    assert.throws(() => queryPayload({ command: 3 }), /command must be 0 \(match\), 1 \(changed\) or 2 \(reconcile\)/);
+    assert.throws(() => queryPayload({ command: 1, since: '1h', pathsOnly: true }), /pathsOnly is a match\/find flag/);
+    assert.throws(() => queryPayload({ command: 0, pattern: '*', from: 2n }), /from\/to are reconcile-only/);
+    assert.throws(() => queryPayload({ command: 1, since: '1h', pattern: '*.md' }), /carries no pattern/);
+    assert.throws(() => queryPayload({ command: 2, since: '1h' }), /not since/);
+    assert.throws(() => queryPayload({ command: 0, pattern: '*', include: ['*.md'] }), /include\/exclude are reconcile-only/);
+  });
+});
+
+describe('querySocket', () => {
+  test('a match sends its pattern, since and json flag, and resolves the QUERY_JSON document', async () => {
+    const daemon = await fakeDaemon({
+      generation: 9n,
+      onQuery(socket, payload) {
+        const expected = Buffer.alloc(24 + 4 + 2);
+        expected.writeUInt8(0, 0);
+        expected.writeUInt8(1, 1);
+        expected.writeUInt16LE(4, 2);
+        expected.writeUInt16LE(2, 4);
+        expected.writeUInt16LE(0, 6);
+        expected.writeBigUInt64LE(0n, 8);
+        expected.writeBigUInt64LE(0n, 16);
+        expected.write('*.md', 24, 'utf8');
+        expected.write('1h', 28, 'utf8');
+        assert.deepEqual(payload, expected, 'the QUERY payload is exactly the documented layout');
+        socket.write(frame(KIND.QUERY_JSON, Buffer.from('[{"name":"a.md"}]\n', 'utf8')));
+      },
+    });
+    try {
+      const result = await queryMatch(daemon.path, '*.md', { since: '1h', json: true, timeoutMs: 5000 });
+      assert.equal(result.document, '[{"name":"a.md"}]\n');
+      assert.deepEqual(result.rows, []);
+      assert.equal(result.end, null);
+      assert.equal(daemon.queries.length, 1);
+      assert.equal(daemon.hellos.length, 1);
+      assert.equal(daemon.hellos[0].readUInt16LE(0), 0x0109, 'the client greets with the query protocol');
+      assert.equal(daemon.subscribes.length, 0, 'a query never subscribes');
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test('a reconcile carries from/to and the include filter, and applies its rows at QUERY_END', async () => {
+    const daemon = await fakeDaemon({
+      generation: 9n,
+      onQuery(socket, payload) {
+        const expected = Buffer.alloc(24 + 2 + 2 + 6 + 2);
+        expected.writeUInt8(2, 0);
+        expected.writeUInt8(0, 1);
+        expected.writeUInt16LE(0, 2);
+        expected.writeUInt16LE(0, 4);
+        expected.writeUInt16LE(0, 6);
+        expected.writeBigUInt64LE(7n, 8);
+        expected.writeBigUInt64LE(9n, 16);
+        expected.writeUInt16LE(1, 24);
+        expected.writeUInt16LE(6, 26);
+        expected.write('src/**', 28, 'utf8');
+        expected.writeUInt16LE(0, 34);
+        assert.deepEqual(payload, expected);
+        socket.write(frame(KIND.QUERY_ENTRY, entryBytes('src/a.ts', CHANGE_ADDED | 0x02)));
+        socket.write(frame(KIND.QUERY_ENTRY, entryBytes('src/b.ts', CHANGE_CHANGED | 0x02)));
+        socket.write(frame(KIND.QUERY_ENTRY, entryBytes('src/gone.ts', CHANGE_DELETED | 0x02)));
+        socket.write(frame(KIND.QUERY_END, queryEnd(3, 1, 1, 1, 9n)));
+      },
+    });
+    try {
+      const result = await queryReconcile(
+        daemon.path,
+        { from: 7n, to: 9n, include: ['src/**'] },
+        { timeoutMs: 5000 },
+      );
+      assert.deepEqual(result.rows, [
+        { name: 'src/a.ts', entry: { flags: CHANGE_ADDED | 0x02, name: 'src/a.ts' } },
+        { name: 'src/b.ts', entry: { flags: CHANGE_CHANGED | 0x02, name: 'src/b.ts' } },
+        { name: 'src/gone.ts', entry: { flags: CHANGE_DELETED | 0x02, name: 'src/gone.ts' } },
+      ]);
+      assert.deepEqual(result.end, { count: 3n, added: 1n, changed: 1n, deleted: 1n, generation: 9n });
+      assert.equal(result.document, null);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test('an ERROR frame rejects with its word as the code', async () => {
+    const daemon = await fakeDaemon({
+      generation: 9n,
+      onQuery(socket, payload) {
+        assert.equal(payload.readUInt8(0), 2);
+        assert.equal(payload.readBigUInt64LE(8), 0n);
+        assert.equal(payload.length, 24);
+        socket.write(errorFrame(2, 'batches start at 7, so generation 0 cannot be reconciled from'));
+      },
+    });
+    try {
+      await assert.rejects(queryReconcile(daemon.path, {}, { timeoutMs: 5000 }), (error) => {
+        assert.equal(error.code, 'batch-too-old');
+        assert.match(error.message, /\(batch-too-old\)/);
+        assert.equal(error.reachable, true);
+        return true;
+      });
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test('find sets paths_only, and an empty typed answer resolves at QUERY_END', async () => {
+    const daemon = await fakeDaemon({
+      generation: 9n,
+      onQuery(socket, payload) {
+        assert.equal(payload.readUInt8(0), 0);
+        assert.equal(payload.readUInt8(1), 2);
+        assert.equal(payload.subarray(24).toString('utf8'), '**/*.ts');
+        socket.write(frame(KIND.QUERY_END, queryEnd(0, 0, 0, 0, 9n)));
+      },
+    });
+    try {
+      const result = await queryFind(daemon.path, '**/*.ts', { timeoutMs: 5000 });
+      assert.deepEqual(result.rows, []);
+      assert.equal(result.end.count, 0n);
+      assert.equal(result.end.generation, 9n);
+      assert.equal(result.document, null);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test('a connection that ends before QUERY_END applies nothing', async () => {
+    const daemon = await fakeDaemon({
+      generation: 9n,
+      onQuery(socket, payload) {
+        assert.equal(payload.readUInt8(0), 1);
+        assert.equal(payload.subarray(24).toString('utf8'), '2d');
+        socket.write(frame(KIND.QUERY_ENTRY, entryBytes('a.md', CHANGE_ADDED | 0x02)));
+        socket.end();
+      },
+    });
+    try {
+      await assert.rejects(queryChanged(daemon.path, '2d', { timeoutMs: 5000 }),
+        /daemon closed the connection before the query answer finished/);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test('a raw payload is sent as-is, and a too-short one is refused locally', async () => {
+    const daemon = await fakeDaemon({
+      generation: 9n,
+      onQuery(socket, payload) {
+        assert.equal(payload.readUInt8(0), 1);
+        assert.equal(payload.subarray(24).toString('utf8'), '30m');
+        socket.write(frame(KIND.QUERY_END, queryEnd(0, 0, 0, 0, 9n)));
+      },
+    });
+    try {
+      const result = await querySocket(daemon.path, queryPayload({ command: 1, since: '30m' }), { timeoutMs: 5000 });
+      assert.equal(result.rows.length, 0);
+      assert.equal(result.end.count, 0n);
+      await assert.rejects(querySocket(daemon.path, Buffer.alloc(3)), /at least 24 bytes/);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test('an unreachable socket rejects with reachable false', async () => {
+    await assert.rejects(queryMatch(socketPath('missing'), '*', { timeoutMs: 1000 }), (error) => {
+      assert.equal(error.reachable, false);
+      return true;
+    });
   });
 });
 

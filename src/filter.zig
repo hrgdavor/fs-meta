@@ -251,6 +251,19 @@ fn decodeFilterSection(
     };
 }
 
+/// Decode a **bare** include/exclude section — `SUBSCRIBE`'s tail when it stands alone. A `QUERY` (`reconcile`) carries
+/// the same section after its own header, so one decoder serves both and the two channels cannot disagree about the
+/// pattern layout.
+///
+/// An empty section is the pass-all filter, not an error: a client that asks for nothing gets everything, exactly as a
+/// subscription with no patterns does.
+pub fn decodeFilterOnly(allocator: std.mem.Allocator, section: []const u8) (DecodeError || std.mem.Allocator.Error)!Subscribe {
+    if (section.len == 0) {
+        return .{ .from_batch = 0, .filter = Filter.passAll(), .storage = &.{} };
+    }
+    return decodeFilterSection(allocator, section, 0, 0, 0, false, null);
+}
+
 /// One `u16 count` list of `u16 length` + bytes, read from `storage` at `pos`.
 fn decodePatternList(
     storage: []const u8,

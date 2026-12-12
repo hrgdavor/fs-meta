@@ -156,6 +156,10 @@ simultaneous-greeting rule anyway.
 | `0x14` | `APP_BATCH_FILE`     | `u64 batch_id`, `u8 change`, `u16 name_len`, name bytes — see § APP_BATCHES            |
 | `0x15` | `APP_BATCH_END`      | `u64 batch_id`, `u8 status` — see § APP_BATCHES                                        |
 | `0x16` | `CLIENT_INFO`        | `u32 pid`, `u16 name_len`, name, `u16 version_len`, version — see § CLIENT_INFO        |
+| `0x17` | `QUERY`              | `u8 command`, `u8 flags`, `u16 pattern_len`, `u16 since_len`, `u16 reserved`, `u64 from`, `u64 to`, then pattern, since and (reconcile) the filter section — see § QUERIES |
+| `0x18` | `QUERY_ENTRY`        | the same 64-byte entry + name as `CHANGE_ENTRY` — see § QUERIES                        |
+| `0x19` | `QUERY_END`          | `u64 count`, `u64 added`, `u64 changed`, `u64 deleted`, `u64 generation` — see § QUERIES |
+| `0x1a` | `QUERY_JSON`         | the CLI's JSON document (UTF-8), terminal — see § QUERIES                              |
 
 **`HELLO` is defined once**, in § Handshake; the row above is a pointer that keeps the kind numbering in one place,
 not a second payload layout.
@@ -573,6 +577,75 @@ cutting a name is the client's job, before it writes the frame.
 the status page reads it. It is **not authentication**: a client can claim any name, and the peer credentials plus the
 `0600` socket mode remain the boundary (§ Owner-only sockets). It is host state, never trio content.
 
+### QUERIES
+
+The CLI answers four questions about a root by reading its trio — `match`, `find`, `changed` and `reconcile` — and a
+client that already holds the socket should not have to parse `files.meta`/`files.txt` itself to ask the same ones.
+`QUERY` (**`0x17`**, protocol `0x0109`) asks the server to run exactly those commands against the root's **on-disk
+trio** (and its batch archive for `reconcile`) and answer with the same data.
+
+**A query is its own connection, and one-shot.** It takes the place of `SUBSCRIBE` in the handshake:
+
+```text
+client → HELLO, QUERY
+server → HELLO, QUERY_ENTRY … QUERY_END            (typed)
+server → HELLO, QUERY_JSON                        (the `json` flag)
+```
+
+It never subscribes, so it never wakes a sleeping root: the answer is the last **published** generation, which is
+exactly what the CLI would print for that root at that moment. A client that needs the tree as it is *now* subscribes
+(which wakes the root) or asks the control plane for a `wake` first.
+
+**`QUERY` payload** (little-endian; header 24 bytes, then the variable part):
+
+```text
+u8   command       0 = match, 1 = changed, 2 = reconcile
+u8   flags         bit 0 = json (answer with QUERY_JSON), bit 1 = paths_only (`find`); other bits refused
+u16  pattern_len
+u16  since_len
+u16  reserved      0, refused when set
+u64  from          reconcile: the consumer's generation
+u64  to            reconcile: inclusive upper bound; 0 = the newest batch
+     pattern       wildmatch pattern (match/find), 0..4096 bytes
+     since         the CLI's `--since` (ISO-8601 or relative `1h`, `30m`, `2d`), 0..64 bytes
+     filter        reconcile only, `SUBSCRIBE`'s include/exclude section verbatim; empty = pass-all
+```
+
+The command/flag combinations are the CLI's, and a combination the CLI has no form for is `ERROR{protocol}`:
+`match` takes a pattern and an optional `since`; `find` is `match` with `paths_only` (the rows are identical, only the
+JSON document differs); `changed` takes a `since` and nothing else; `reconcile` takes `from`/`to` and the filter and
+refuses a pattern or a `since`.
+
+**Typed answer.** One `QUERY_ENTRY` per row (the same 64-byte entry + name `CHANGE_ENTRY` carries, so the entry
+decoder is the same one), then `QUERY_END` (**`0x19`**, 40 bytes):
+
+```text
+u64 count, added, changed, deleted, generation
+```
+
+For `match`/`find`/`changed` the entry is the trio entry and the three split counts are `0`; for `reconcile` the entry
+carries the change kind in its change bits (`0x20` added, `0x40` changed, `0x80` deleted, § 17.2), its `mtime_ns` is
+`0` (a change record carries identity, not a post-state mtime) and the split counts are the change counts.
+`generation` is the state the answer describes: the trio's generation for `match`/`changed`, the reconciled `to` for
+`reconcile`. A client applies the rows at `QUERY_END`, for the same reason a batch is applied at `END_BATCH`.
+
+**JSON answer.** With `flags` bit 0 the server answers with one `QUERY_JSON` (**`0x1A`**) frame whose payload is the
+CLI's document **byte for byte** — `match --json` and `changed --json` are the entry objects, `find --json` the names,
+`reconcile --json` the `{"name", "kind"}` records. The typed row frames are not sent in that mode; the document is the
+whole answer, and the connection ends.
+
+**Refusals are the protocol's own codes.** `reconcile` keeps the two batch refusals: `ERROR{2}` (`batch-too-old`) when
+`from` predates the retained window, `ERROR{3}` (`batch-gap`) when `to` is past it — the detail names the window
+(`batches start at 41`, `the archive holds 41..60`) exactly as the CLI's sentence does. A root with no usable trio is
+`ERROR{protocol}` ("no trio under the root yet" / "the trio does not validate"), and an unparseable `since` is
+`ERROR{protocol}` too, never "no filter".
+
+**The control plane answers the same questions in JSON.** `query.match`, `query.find`, `query.changed` and
+`query.reconcile` (§ `FORMAT.daemon.md` § 4d) take `root` plus the same fields and reply with the document — the same
+executor, so the two channels cannot disagree.
+
+**`fsmeta serve` answers too**, because the code path is shared: a query on its socket reads the same on-disk trio.
+
 ### What the wire deliberately does not carry
 
 - **File contents.** A client that needs a file's bytes asks the host OS, not the engine; the engine hashes on request
@@ -669,7 +742,7 @@ greet at once, and no state machine whose order can deadlock.
 The layout above is the format. Three of its values are this implementation's choice, and they are pinned here so a
 client author reads them instead of inferring them from the server's bytes.
 
-**`protocol` is `0x0108`** — major 1, minor 8. A client must use major 1; a different major is
+**`protocol` is `0x0109`** — major 1, minor 9. A client must use major 1; a different major is
 `unsupported-version`. The minor is negotiated by allowance, as above. Minor 1 is the `STATE` frame (§ STATE), minor
 2 is `GIT_EVENT` (§ GIT_EVENT), minor 3 is the staged-build barrier, minor 4 adds the streamed stage batch, minor 5
 adds `SUBSCRIBE_V3` with the stage-batch replay cursor (§ BUILD_STAGES), minor 6 adds the app-published

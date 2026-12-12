@@ -77,6 +77,7 @@ const batch = @import("batch.zig");
 const wire = @import("wire.zig");
 const engine = @import("engine.zig");
 const filter_mod = @import("filter.zig");
+const query_exec = @import("query_exec.zig");
 const safe_dir = @import("safe_dir.zig");
 const socket_security = @import("socket_security.zig");
 
@@ -234,7 +235,7 @@ pub fn run(
                 stream.close(io);
             };
         } else {
-            serveConnection(io, allocator, stream, window, options) catch {};
+            serveConnection(io, allocator, stream, root, window, options) catch {};
             stream.close(io);
         }
     }
@@ -249,6 +250,7 @@ pub fn serveConnection(
     io: std.Io,
     gpa: std.mem.Allocator,
     stream: std.Io.net.Stream,
+    root: []const u8,
     window: BatchWindow,
     options: ServeOptions,
 ) !void {
@@ -294,8 +296,11 @@ pub fn serveConnection(
         refuse(io, stream, .protocol, "{s}", .{frameErrorWord(err)});
         return;
     };
-    const sub = (try negotiateWith(io, stream, &reader.interface, window, hello_frame, arena)) orelse return;
-    try replay(io, arena, stream, window, sub.from_batch, &sub.filter);
+    const negotiated = (try negotiateWith(io, stream, &reader.interface, window, hello_frame, arena)) orelse return;
+    switch (negotiated) {
+        .subscribe => |sub| try replay(io, arena, stream, window, sub.from_batch, &sub.filter),
+        .query => |request| try serveQuery(io, arena, stream, root, request, nowMs(io)),
+    }
 }
 
 /// The eight bytes that open the exec dialect (`FORMAT.socket.md` § The `{{` dialect). Exactly eight,
@@ -393,6 +398,153 @@ fn serveExec(io: std.Io, arena: std.mem.Allocator, stream: std.Io.net.Stream, re
 /// valid through replay and live streaming after the frame buffer has been reused.
 const Subscribe = filter_mod.Subscribe;
 
+/// What the second frame of the handshake asked for. A connection is **either** a subscriber or a one-shot query, never
+/// both: a query answers from the trio and ends the connection, which is what keeps the live stream a stream.
+const Negotiated = union(enum) {
+    subscribe: Subscribe,
+    query: wire.Query,
+};
+
+/// Milliseconds on the CLI's clock: the reference `--since`'s relative forms are measured against. A query answer on a
+/// socket is therefore "1h ago" relative to the *server's* now, not the client's, which is the only clock that can
+/// agree with the mtimes the server reports.
+fn nowMs(io: std.Io) u64 {
+    const nanos = std.Io.Clock.real.now(io).nanoseconds;
+    return if (nanos <= 0) 0 else @intCast(@divTrunc(nanos, 1_000_000));
+}
+
+/// Answer one `QUERY` on `stream` (`FORMAT.socket.md` § QUERIES). Shared by `serve` and the daemon, so the two channels
+/// answer identically — including the replay refusals, which use the protocol's own codes `2` and `3`.
+///
+/// The answer is either the typed rows (`QUERY_ENTRY` … `QUERY_END`) or, when the request asked for it, one
+/// `QUERY_JSON` document. A query is one-shot: the caller closes the connection after this returns.
+pub fn serveQuery(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    stream: std.Io.net.Stream,
+    root: []const u8,
+    request: wire.Query,
+    now_ms: u64,
+) !void {
+    var decoded: ?filter_mod.Subscribe = null;
+    defer if (decoded) |*subscription| {
+        if (subscription.storage.len > 0) arena.free(subscription.storage);
+        subscription.filter.deinit(arena);
+    };
+
+    var exec_request: query_exec.Request = .{ .command = .match };
+    switch (request.command) {
+        .match => {
+            exec_request = .{ .command = .match, .pattern = request.pattern, .since = request.since };
+        },
+        .changed => {
+            if (request.pattern.len > 0 or request.to != 0 or request.from != 0) {
+                refuse(io, stream, .protocol, "changed takes a since timestamp and nothing else", .{});
+                return;
+            }
+            if (request.pathsOnly()) {
+                refuse(io, stream, .protocol, "paths_only is a match/find flag", .{});
+                return;
+            }
+            if (request.since.len == 0) {
+                refuse(io, stream, .protocol, "changed needs a since timestamp", .{});
+                return;
+            }
+            exec_request = .{ .command = .changed, .since = request.since };
+        },
+        .reconcile => {
+            if (request.pattern.len > 0 or request.since.len > 0) {
+                refuse(io, stream, .protocol, "reconcile takes from/to and a filter, not a pattern or since", .{});
+                return;
+            }
+            if (request.pathsOnly()) {
+                refuse(io, stream, .protocol, "paths_only is a match/find flag", .{});
+                return;
+            }
+            var include: []const []const u8 = &.{};
+            var exclude: []const []const u8 = &.{};
+            if (request.filter_section.len > 0) {
+                decoded = filter_mod.decodeFilterOnly(arena, request.filter_section) catch {
+                    refuse(io, stream, .protocol, "malformed QUERY filter section", .{});
+                    return;
+                };
+                const subscription = decoded.?;
+                const includes = try arena.alloc([]const u8, subscription.filter.include.len);
+                for (subscription.filter.include, includes) |pattern, *slot| slot.* = pattern.bytes;
+                const excludes = try arena.alloc([]const u8, subscription.filter.exclude.len);
+                for (subscription.filter.exclude, excludes) |pattern, *slot| slot.* = pattern.bytes;
+                include = includes;
+                exclude = excludes;
+            }
+            exec_request = .{
+                .command = .reconcile,
+                .from = request.from,
+                .to = request.to,
+                .include = include,
+                .exclude = exclude,
+            };
+        },
+    }
+
+    const outcome = query_exec.execute(arena, io, root, exec_request, .{
+        .json = request.wantsJson(),
+        .paths_only = request.pathsOnly(),
+    }, now_ms * std.time.ns_per_ms) catch |err| switch (err) {
+        error.NoTrio => {
+            refuse(io, stream, .protocol, "no trio under the root yet; a pass has to publish first", .{});
+            return;
+        },
+        error.InvalidTrio => {
+            refuse(io, stream, .protocol, "the trio does not validate; run fsmeta verify", .{});
+            return;
+        },
+        error.InvalidSince => {
+            refuse(io, stream, .protocol, "invalid since timestamp", .{});
+            return;
+        },
+        error.InvalidRequest => {
+            refuse(io, stream, .protocol, "invalid query arguments", .{});
+            return;
+        },
+        else => return err,
+    };
+
+    switch (outcome) {
+        .refused => |refusal| switch (refusal.code) {
+            .batch_too_old => refuse(io, stream, .batch_too_old, "batches start at {d}, so generation {d} cannot be reconciled from", .{ refusal.first, refusal.from }),
+            .batch_gap => refuse(io, stream, .batch_gap, "no batch {d}; the archive holds {d}..{d}", .{ refusal.to, refusal.first, refusal.last }),
+        },
+        .answer => |answer| {
+            if (answer.json) |document| {
+                // A frame is bounded by `wire.max_frame` (1 MiB) on both sides, and a document is the whole answer on
+                // one frame. A big root's document can exceed it, and a truncated JSON document would parse as a
+                // smaller answer — the one failure this protocol refuses to make silent. The typed frames stream, so
+                // they are the answer for a large result.
+                if (document.len > wire.max_frame) {
+                    refuse(io, stream, .protocol, "the JSON document is {d} bytes, over the {d}-byte frame limit; ask for the typed answer instead", .{ document.len, wire.max_frame });
+                    return;
+                }
+                try writeFrame(io, stream, .query_json, document);
+                return;
+            }
+            for (answer.rows) |row| {
+                const frame = try arena.alloc(u8, wire.prefix_size + format.entry_size + row.name.len);
+                wire.writeChangeEntryAs(frame, .query_entry, row.entry, row.name);
+                try writeBytes(io, stream, frame);
+            }
+            var end_bytes: [wire.prefix_size + wire.query_end_size]u8 = undefined;
+            (wire.QueryEnd{
+                .count = @intCast(answer.rows.len),
+                .added = answer.added,
+                .changed = answer.changed,
+                .deleted = answer.deleted,
+                .generation = answer.generation,
+            }).write(&end_bytes);
+            try writeBytes(io, stream, &end_bytes);
+        },
+    }
+}
+
 /// The handshake: send `HELLO` for the window's newest batch, read the peer's, then its `SUBSCRIBE`.
 /// Returns the client's `from_batch` and filter, or `null` when the request was refused (an `ERROR` has been sent).
 fn negotiate(
@@ -401,7 +553,7 @@ fn negotiate(
     reader: *std.Io.Reader,
     window: BatchWindow,
     allocator: std.mem.Allocator,
-) !?Subscribe {
+) !?Negotiated {
     const first = (try readFramePrefix(io, stream, reader)) orelse return null;
     return negotiateWith(io, stream, reader, window, first, allocator);
 }
@@ -415,7 +567,7 @@ fn negotiateWith(
     window: BatchWindow,
     hello_frame: wire.Frame,
     allocator: std.mem.Allocator,
-) !?Subscribe {
+) !?Negotiated {
     // Simultaneous greeting: both sides send HELLO without waiting for the other (FORMAT.socket.md).
     const ours = wire.Hello{
         .protocol = protocol,
@@ -446,6 +598,15 @@ fn negotiateWith(
     }
 
     const subscribe_frame = (try readFramePrefix(io, stream, reader)) orelse return null;
+    // A `QUERY` takes the place of `SUBSCRIBE`; a query connection answers and ends, it never replays or streams.
+    if (subscribe_frame.kind == .query) {
+        const payload = reader.take(subscribe_frame.length) catch return null;
+        const request = wire.Query.read(payload) catch |err| {
+            refuse(io, stream, .protocol, "{s}", .{frameErrorWord(err)});
+            return null;
+        };
+        return .{ .query = request };
+    }
     if (subscribe_frame.kind != .subscribe) {
         refuse(io, stream, .protocol, "expected SUBSCRIBE", .{});
         return null;
@@ -479,7 +640,7 @@ fn negotiateWith(
             return null;
         }
     }
-    return decoded;
+    return .{ .subscribe = decoded };
 }
 
 /// Send `START_BATCH` … `END_BATCH` for every generation after `from_batch`, applying the consumer's
@@ -536,7 +697,14 @@ fn liveConnection(io: std.Io, root: []const u8, stream: std.Io.net.Stream, live:
     var window = try openBatchWindow(io, root);
     defer if (window.dir) |dir| dir.close(io);
 
-    const sub = (try negotiate(io, stream, &reader.interface, window, arena)) orelse return;
+    const negotiated = (try negotiate(io, stream, &reader.interface, window, arena)) orelse return;
+    const sub = switch (negotiated) {
+        .query => |request| {
+            try serveQuery(io, arena, stream, root, request, nowMs(io));
+            return;
+        },
+        .subscribe => |sub| sub,
+    };
     try replay(io, arena, stream, window, sub.from_batch, &sub.filter);
 
     // The replay's own handle is no longer needed; the live loop opens the archive per delivery so it
@@ -799,6 +967,7 @@ fn frameErrorWord(err: wire.ReadError) []const u8 {
         error.InvalidBuild => "invalid-build",
         error.InvalidAppBatch => "invalid-app-batch",
         error.InvalidClientInfo => "invalid-client-info",
+        error.InvalidQuery => "invalid-query",
     };
 }
 
@@ -1025,7 +1194,7 @@ test "the exec dialect is off by default, and a refused opener gets the protocol
     defer server_side.close(io);
 
     try writeBytes(io, client, exec_opening ++ "1 0\n");
-    try serveConnection(io, arena, server_side, .{}, .{});
+    try serveConnection(io, arena, server_side, "unused", .{}, .{});
 
     var read_buffer: [256]u8 = undefined;
     var reader = std.Io.net.Stream.Reader.init(client, io, &read_buffer);

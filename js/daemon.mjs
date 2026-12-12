@@ -24,6 +24,9 @@
 //                                daemon has after it, and return the current names
 //   queryNames(socketPath)       replay names from the wire without a baseline
 //   replayNames(socketPath)      the same, from an explicit batch and baseline
+//   queryMatch/queryFind/queryChanged/queryReconcile
+//                                one CLI query against the trio on disk, answered
+//                                on a connection that never subscribes
 //
 // `namesForRoot` is the one a tool wants: it is correct after the daemon's
 // retention has pruned the oldest batches, because the trio supplies the state
@@ -62,14 +65,22 @@ export const KIND = {
   APP_BATCH_FILE: 0x14,
   APP_BATCH_END: 0x15,
   CLIENT_INFO: 0x16,
+  QUERY: 0x17,
+  QUERY_ENTRY: 0x18,
+  QUERY_END: 0x19,
+  QUERY_JSON: 0x1a,
 };
 
-/** The protocol this client speaks: major 1, minor 8 (`0x0108`). It subscribes with the original form; the
+/** The protocol this client speaks: major 1, minor 9 (`0x0109`). It subscribes with the original form; the
  *  staged-build frames are for clients that opt into `SUBSCRIBE_V2`/`SUBSCRIBE_V3` (`FORMAT.socket.md` § BUILD_STAGES),
- *  `APP_BATCH_*` lets a builder publish its own output (§ APP_BATCHES), and `CLIENT_INFO` lets it say what it is —
+ *  `APP_BATCH_*` lets a builder publish its own output (§ APP_BATCHES), `CLIENT_INFO` lets it say what it is —
  *  sent only to a daemon that announces `0x0108`, because an older one would end the connection on an unknown kind
- *  (§ CLIENT_INFO). */
-export const PROTOCOL = 0x0108;
+ *  (§ CLIENT_INFO) — and `QUERY` asks one question on a connection that never subscribes (§ QUERIES). */
+export const PROTOCOL = 0x0109;
+
+/** The minor that first understands the one-shot `QUERY` frames (`QUERY`, `QUERY_ENTRY`, `QUERY_END`, `QUERY_JSON`),
+ *  which is also the version this client speaks. */
+export const PROTOCOL_QUERY = 0x0109;
 
 /** The minor that first understands `CLIENT_INFO`. */
 export const PROTOCOL_CLIENT_INFO = 0x0108;
@@ -368,6 +379,90 @@ export function appBatchEndPayload({ batchId, status = 'ok' } = {}) {
   payload.writeBigUInt64LE(u64(batchId), 0);
   payload.writeUInt8(code, 8);
   return payload;
+}
+
+// ------------------------------------------------------------------ one-shot queries
+
+/** `QUERY`'s fixed header (`FORMAT.socket.md` § QUERIES): `u8 command`, `u8 flags`, `u16 pattern_len`,
+ *  `u16 since_len`, `u16 reserved`, `u64 from`, `u64 to`. The two strings and the filter section follow it. */
+export const QUERY_HEADER = 24;
+
+/** `QUERY_END`'s payload: `u64 count`, `u64 added`, `u64 changed`, `u64 deleted`, `u64 generation`. */
+export const QUERY_END_SIZE = 40;
+
+/** The longest pattern and `--since` string a `QUERY` may carry (`wire.zig`'s `query_max_pattern`/`query_max_since`). */
+export const QUERY_MAX_PATTERN = 4096;
+export const QUERY_MAX_SINCE = 64;
+
+/** `QUERY.flags` bit 0: answer with the CLI's JSON document (`QUERY_JSON`) instead of the typed rows. */
+export const QUERY_FLAG_JSON = 0x01;
+/** `QUERY.flags` bit 1: `find` — names only in the JSON document. Only valid with `match`. */
+export const QUERY_FLAG_PATHS_ONLY = 0x02;
+
+/** The commands a `QUERY` can carry, by their wire numbers. */
+export const QUERY_MATCH = 0;
+export const QUERY_CHANGED = 1;
+export const QUERY_RECONCILE = 2;
+
+/**
+ * One `QUERY` payload (`FORMAT.socket.md` § QUERIES): the fixed header, then `pattern`, `since`, and — for
+ * `reconcile` only — the include/exclude section in `SUBSCRIBE`'s exact layout.
+ *
+ * Every placement rule the server enforces is checked here too, before a frame is sent: a client-side misuse is a
+ * programming error, and a clear `Error` is cheaper to debug than the server's `ERROR{protocol}` and a closed
+ * connection. An empty filter section is the pass-all form, so a `reconcile` with no patterns carries none.
+ */
+export function queryPayload({
+  command,
+  pattern = '',
+  since = '',
+  from = 0n,
+  to = 0n,
+  include = [],
+  exclude = [],
+  json = false,
+  pathsOnly = false,
+} = {}) {
+  const reconcile = command === QUERY_RECONCILE;
+  if (command !== QUERY_MATCH && command !== QUERY_CHANGED && !reconcile) {
+    throw new Error(`query command must be 0 (match), 1 (changed) or 2 (reconcile), not ${command}`);
+  }
+  if (pathsOnly && command !== QUERY_MATCH) throw new Error('pathsOnly is a match/find flag');
+  if (!reconcile && (u64(from) !== 0n || u64(to) !== 0n)) throw new Error('from/to are reconcile-only');
+  if (!reconcile && (include.length > 0 || exclude.length > 0)) throw new Error('include/exclude are reconcile-only');
+  if (command !== QUERY_MATCH && pattern !== '') throw new Error(`command ${command} carries no pattern`);
+  if (reconcile && since !== '') throw new Error('reconcile carries from/to and a filter, not since');
+
+  const patternBytes = Buffer.from(String(pattern), 'utf8');
+  const sinceBytes = Buffer.from(String(since), 'utf8');
+  if (patternBytes.length > QUERY_MAX_PATTERN) {
+    throw new Error(`query pattern is ${patternBytes.length} UTF-8 bytes; the limit is ${QUERY_MAX_PATTERN}`);
+  }
+  if (sinceBytes.length > QUERY_MAX_SINCE) {
+    throw new Error(`query since is ${sinceBytes.length} UTF-8 bytes; the limit is ${QUERY_MAX_SINCE}`);
+  }
+
+  const head = Buffer.alloc(QUERY_HEADER);
+  head.writeUInt8(command, 0);
+  head.writeUInt8((json ? QUERY_FLAG_JSON : 0) | (pathsOnly ? QUERY_FLAG_PATHS_ONLY : 0), 1);
+  head.writeUInt16LE(patternBytes.length, 2);
+  head.writeUInt16LE(sinceBytes.length, 4);
+  head.writeUInt16LE(0, 6); // reserved: the server refuses a payload that sets it
+  head.writeBigUInt64LE(u64(from), 8);
+  head.writeBigUInt64LE(u64(to), 16);
+
+  const parts = [head, patternBytes, sinceBytes];
+  if (reconcile && (include.length > 0 || exclude.length > 0)) {
+    const includeCount = Buffer.alloc(2);
+    includeCount.writeUInt16LE(include.length, 0);
+    parts.push(includeCount);
+    for (const item of include) parts.push(lengthPrefixed(item));
+    const excludeCount = Buffer.alloc(2);
+    excludeCount.writeUInt16LE(exclude.length, 0);
+    parts.push(excludeCount);
+    for (const item of exclude) parts.push(lengthPrefixed(item));
+  }
+  return Buffer.concat(parts);
 }
 
 /** A `STAGE_BATCH_START` server payload (`u16 stage`, `u64 generation`, `u64 parent`, `u64 started_ns`). */
@@ -1031,6 +1126,229 @@ export function replayNames(socketPath, {
 export async function queryNames(socketPath, { fromBatch = 0n, include = [], exclude = [], timeoutMs } = {}) {
   const result = await replayNames(socketPath, { fromBatch, include, exclude, timeoutMs });
   return [...result.names.keys()].sort();
+}
+
+/**
+ * One `QUERY` on its own connection (`FORMAT.socket.md` § QUERIES): send `HELLO`, wait for the server's greeting, send
+ * `QUERY` in place of `SUBSCRIBE`, then read `QUERY_ENTRY` frames until `QUERY_END` — or one `QUERY_JSON` — and close.
+ *
+ * `payloadOrRequest` is a payload from {@link queryPayload} or the request object it takes. The typed answer is
+ * applied only at `QUERY_END`, exactly as a batch is applied only at `END_BATCH`: a connection that dies after some
+ * entries rejects rather than resolving with half an answer. A `QUERY_JSON` answer carries no counts on the wire, so
+ * `end` is `null` and `rows` empty in that case.
+ *
+ * An `ERROR` frame rejects with the module's `(word)` vocabulary and `.code` set to the word (`protocol`,
+ * `batch-too-old`, `batch-gap`); an unreachable socket, a malformed frame or a timeout is an `Error` too.
+ *
+ * There is no subscription here: no watcher, no replay, no `PING` keep-alive loop. The connection is closed as soon as
+ * the answer arrives.
+ *
+ * @param {string} socketPath
+ * @param {Buffer | object} payloadOrRequest a `QUERY` payload, or the request `queryPayload` takes
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {Promise<{
+ *   rows: { name: string, entry: { flags: number, name: string } }[],
+ *   end: { count: bigint, added: bigint, changed: bigint, deleted: bigint, generation: bigint } | null,
+ *   document: string | null,
+ * }>}
+ */
+export async function querySocket(socketPath, payloadOrRequest, { timeoutMs = 10_000 } = {}) {
+  const query = Buffer.isBuffer(payloadOrRequest) ? payloadOrRequest : queryPayload(payloadOrRequest);
+  if (query.length < QUERY_HEADER) {
+    throw new Error(`a QUERY payload needs at least ${QUERY_HEADER} bytes, not ${query.length}`);
+  }
+
+  return new Promise((resolvePromise, reject) => {
+    let buffered = Buffer.alloc(0);
+    let settled = false;
+    let connected = false;
+    let pending = [];
+    let answer = { rows: [], end: null, document: null };
+
+    const socket = connect({ path: socketPath });
+    socket.setNoDelay(true);
+
+    const timer = setTimeout(() => {
+      fail(new Error(`daemon did not answer the query within ${timeoutMs} ms`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    function protocolError(message) {
+      const error = new Error(message);
+      error.code = 'protocol';
+      return error;
+    }
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.end();
+      socket.destroy();
+      resolvePromise(answer);
+    }
+
+    function fail(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        error.reachable = connected;
+      } catch {
+        // A frozen error object is still a rejection; the flag is best effort.
+      }
+      socket.destroy();
+      reject(error);
+    }
+
+    function onMessage(kind, payload) {
+      switch (kind) {
+        case KIND.HELLO: {
+          if (payload.length !== HELLO_PAYLOAD) {
+            throw protocolError(`daemon greeted with ${payload.length} bytes, not 24`);
+          }
+          const protocol = payload.readUInt16LE(0);
+          const entrySize = payload.readUInt16LE(2);
+          const hashAlgorithm = payload.readUInt8(4);
+          if (protocol >>> 8 !== PROTOCOL >>> 8) {
+            const error = new Error(`daemon speaks protocol 0x${protocol.toString(16)}; this client needs major 1`);
+            error.code = 'protocol';
+            throw error;
+          }
+          if (entrySize !== ENTRY_SIZE) {
+            const error = new Error(`daemon uses ${entrySize}-byte entries, not ${ENTRY_SIZE}`);
+            error.code = 'unsupported-entry-size';
+            throw error;
+          }
+          if (hashAlgorithm !== 0) {
+            const error = new Error(`daemon hashes with algorithm ${hashAlgorithm}, not wyhash64`);
+            error.code = 'unsupported-hash';
+            throw error;
+          }
+          // The query goes out only now that the greeting is accepted: a daemon this client cannot talk to has already
+          // said so, and its message is reported instead of a `QUERY` it may not understand.
+          socket.write(frame(KIND.QUERY, query));
+          break;
+        }
+        case KIND.QUERY_ENTRY: {
+          // The same self-delimiting payload as CHANGE_ENTRY, so one parser serves both. A reconcile row's change kind
+          // is in the entry's change bits (0x20 added, 0x40 changed, 0x80 deleted).
+          const entry = parseEntry(payload);
+          pending.push({ name: entry.name, entry });
+          break;
+        }
+        case KIND.QUERY_END: {
+          if (payload.length !== QUERY_END_SIZE) {
+            throw protocolError(`daemon sent a ${payload.length}-byte QUERY_END, not ${QUERY_END_SIZE}`);
+          }
+          // Committed here, not as the entries arrive: a half-read answer must not be mistaken for the whole one.
+          answer = {
+            rows: pending,
+            end: {
+              count: payload.readBigUInt64LE(0),
+              added: payload.readBigUInt64LE(8),
+              changed: payload.readBigUInt64LE(16),
+              deleted: payload.readBigUInt64LE(24),
+              generation: payload.readBigUInt64LE(32),
+            },
+            document: null,
+          };
+          pending = [];
+          finish();
+          break;
+        }
+        case KIND.QUERY_JSON: {
+          if (pending.length > 0) throw protocolError('daemon sent rows and a QUERY_JSON document in one answer');
+          answer = { rows: [], end: null, document: payload.toString('utf8') };
+          finish();
+          break;
+        }
+        case KIND.ERROR: {
+          if (payload.length < 2) throw protocolError('daemon sent a short ERROR');
+          const code = payload.readUInt16LE(0);
+          const detail = payload.subarray(2).toString('utf8');
+          const error = new Error(`daemon refused the query (${errorWord(code)}): ${detail}`);
+          error.code = errorWord(code);
+          throw error;
+        }
+        case KIND.PING:
+          socket.write(frame(KIND.PONG, Buffer.alloc(0)));
+          break;
+        case KIND.PONG:
+          break; // a keep-alive from a server that has not answered yet; the answer still ends at QUERY_END
+        default: {
+          const error = protocolError(`daemon sent unknown frame kind 0x${kind.toString(16)}`);
+          throw error;
+        }
+      }
+    }
+
+    socket.on('connect', () => {
+      connected = true;
+      try {
+        socket.write(frame(KIND.HELLO, helloPayload()));
+      } catch (error) {
+        fail(error);
+      }
+    });
+
+    socket.on('data', (chunk) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      try {
+        while (buffered.length >= FRAME_HEADER) {
+          const kind = buffered.readUInt16LE(0);
+          const flags = buffered.readUInt16LE(2);
+          const length = buffered.readUInt32LE(4);
+          if (flags !== 0) throw protocolError(`daemon set unsupported frame flags 0x${flags.toString(16)}`);
+          if (length > MAX_FRAME) {
+            throw protocolError(`daemon sent a ${length}-byte frame, over the 1 MiB limit`);
+          }
+          if (buffered.length < FRAME_HEADER + length) break;
+          const payload = buffered.subarray(FRAME_HEADER, FRAME_HEADER + length);
+          buffered = buffered.subarray(FRAME_HEADER + length);
+          onMessage(kind, payload);
+          if (settled) return;
+        }
+      } catch (error) {
+        fail(error);
+      }
+    });
+
+    socket.on('error', (error) => {
+      fail(new Error(`daemon socket ${socketPath}: ${error.message}`));
+    });
+
+    socket.on('close', () => {
+      if (!settled) fail(new Error('daemon closed the connection before the query answer finished'));
+    });
+  });
+}
+
+/** `match`: `pattern` is a wildmatch pattern; an optional `since` narrows it to newer files. */
+export function queryMatch(socketPath, pattern, { since = '', json = false, pathsOnly = false, timeoutMs } = {}) {
+  return querySocket(socketPath, { command: QUERY_MATCH, pattern, since, json, pathsOnly }, { timeoutMs });
+}
+
+/** `find`: {@link queryMatch} with `paths_only`, so a JSON answer lists names instead of entry objects. */
+export function queryFind(socketPath, pattern, { since = '', json = false, timeoutMs } = {}) {
+  return querySocket(socketPath, { command: QUERY_MATCH, pattern, since, json, pathsOnly: true }, { timeoutMs });
+}
+
+/** `changed`: the files newer than `since` (the CLI's `--since` form). The server refuses an empty one. */
+export function queryChanged(socketPath, since, { json = false, timeoutMs } = {}) {
+  return querySocket(socketPath, { command: QUERY_CHANGED, since, json }, { timeoutMs });
+}
+
+/**
+ * `reconcile`: fold the batches after `from` up to and including `to` (`0n` = the newest retained batch) into one
+ * change record, filtered by `include`/`exclude`. `from`/`to` are the consumer's generation, not a timestamp.
+ */
+export function queryReconcile(
+  socketPath,
+  { from = 0n, to = 0n, include = [], exclude = [] } = {},
+  { json = false, timeoutMs } = {},
+) {
+  return querySocket(socketPath, { command: QUERY_RECONCILE, from, to, include, exclude, json }, { timeoutMs });
 }
 
 /**

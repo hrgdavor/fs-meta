@@ -76,6 +76,12 @@ pub const Command = enum {
     root_wake,
     root_status,
     daemon_shutdown,
+    /// The CLI's queries, answered from the root's on-disk trio (`FORMAT.daemon.md` § 4d). `query.find` is
+    /// `query.match` with the names-only document.
+    query_match,
+    query_find,
+    query_changed,
+    query_reconcile,
 
     pub fn wire(self: Command) []const u8 {
         return switch (self) {
@@ -88,6 +94,10 @@ pub const Command = enum {
             .root_wake => "root.wake",
             .root_status => "root.status",
             .daemon_shutdown => "daemon.shutdown",
+            .query_match => "query.match",
+            .query_find => "query.find",
+            .query_changed => "query.changed",
+            .query_reconcile => "query.reconcile",
         };
     }
 
@@ -131,6 +141,16 @@ pub const Request = struct {
     nested: bool = false,
     /// `root.remove --force`: remove a root that still has subscribers.
     force: bool = false,
+    /// `query.match|find`: the wildmatch pattern; `query.changed`: absent; `query.reconcile`: absent.
+    pattern: ?[]const u8 = null,
+    /// `query.match|find|changed`: the CLI's `--since` form (ISO-8601 or relative).
+    since: ?[]const u8 = null,
+    /// `query.reconcile`: the consumer's generation and the inclusive upper bound (`null` = the newest batch).
+    from: ?u64 = null,
+    to: ?u64 = null,
+    /// `query.reconcile`: the include/exclude patterns, in `gitignore`/`wildmatch` syntax.
+    include: []const []const u8 = &.{},
+    exclude: []const []const u8 = &.{},
 };
 
 pub const ParseError = error{
@@ -236,7 +256,43 @@ pub fn parseRequest(allocator: std.mem.Allocator, line: []const u8) ParseError!R
             else => return error.WrongType,
         };
     }
+    request.pattern = try optionalString(object, "pattern");
+    request.since = try optionalString(object, "since");
+    if (object.get("from")) |value| {
+        request.from = switch (value) {
+            .integer => |i| if (i < 0) return error.WrongType else @intCast(i),
+            else => return error.WrongType,
+        };
+    }
+    if (object.get("to")) |value| {
+        request.to = switch (value) {
+            .integer => |i| if (i < 0) return error.WrongType else @intCast(i),
+            else => return error.WrongType,
+        };
+    }
+    request.include = try optionalStringArray(allocator, object, "include");
+    request.exclude = try optionalStringArray(allocator, object, "exclude");
     return request;
+}
+
+/// A JSON array of strings (`query.reconcile`'s `include`/`exclude`), or an empty slice when absent. The strings point
+/// into `allocator`, like every other request field.
+fn optionalStringArray(
+    allocator: std.mem.Allocator,
+    object: std.json.ObjectMap,
+    key: []const u8,
+) ParseError![]const []const u8 {
+    const value = object.get(key) orelse return &.{};
+    if (value != .array) return error.WrongType;
+    const items = value.array.items;
+    const out = try allocator.alloc([]const u8, items.len);
+    for (items, out) |item, *slot| {
+        slot.* = switch (item) {
+            .string => |text| text,
+            else => return error.WrongType,
+        };
+    }
+    return out;
 }
 
 fn optionalString(object: std.json.ObjectMap, key: []const u8) ParseError!?[]const u8 {

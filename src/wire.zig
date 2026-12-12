@@ -28,13 +28,16 @@ const format = @import("format.zig");
 /// can report its own output without the daemon scanning the whole stage folder, `0x0107` lets such a batch
 /// supply each file's content hash, size and mtime (`app_batch_flag_hash`) instead of making the daemon read every
 /// generated file again, and `0x0108` adds `CLIENT_INFO` (§ CLIENT_INFO), the optional frame in which a client says
-/// what it is. There are no deployed
+/// what it is, and `0x0109` adds the one-shot query frames (§ QUERIES): `QUERY`, `QUERY_ENTRY`, `QUERY_END` and
+/// `QUERY_JSON`, so a client can ask `match`/`find`/`changed`/`reconcile` of the server instead of reading the trio
+/// itself. There are no deployed
 /// clients, so the minor bump is the whole compatibility story: every implementation is updated together, and no
 /// capability bit gate is carried for a population of zero. A `0x0100` peer is still accepted — `checkHello` compares
-/// majors — but it will not understand `0x09`, `0x0A`, `0x0B`–`0x15` or `0x16`, which is why the daemon speaks
-/// `0x0108` and the document says so. `fsmeta serve` announces the same version and simply never emits the
+/// majors — but it will not understand `0x09`, `0x0A`, `0x0B`–`0x15`, `0x16` or `0x17`–`0x1A`, which is why the
+/// implementations speak `0x0109` and the document says so. `fsmeta serve` announces the same version and simply
+/// never emits the
 /// daemon-only frames.
-pub const protocol: u16 = 0x0108;
+pub const protocol: u16 = 0x0109;
 
 /// The prefix is 8 bytes: `u16 kind`, `u16 flags`, `u32 length`.
 pub const prefix_size = 8;
@@ -88,6 +91,14 @@ pub const Kind = enum(u16) {
     app_batch_end = 0x15,
     /// What the client calls itself (protocol `0x0108`). Client to server, optional, before `SUBSCRIBE`.
     client_info = 0x16,
+    /// A one-shot query against the root's trio (protocol `0x0109`). Client to server, in place of `SUBSCRIBE`.
+    query = 0x17,
+    /// One row of a typed `QUERY` answer: the 64-byte entry plus the name (protocol `0x0109`). Server to client.
+    query_entry = 0x18,
+    /// The commit of a typed `QUERY` answer: counts and the generation it describes (protocol `0x0109`).
+    query_end = 0x19,
+    /// The CLI's JSON document for a `QUERY` that asked for `json` (protocol `0x0109`). Terminal.
+    query_json = 0x1A,
 
     pub fn fromInt(value: u16) ?Kind {
         return switch (value) {
@@ -113,6 +124,10 @@ pub const Kind = enum(u16) {
             0x14 => .app_batch_file,
             0x15 => .app_batch_end,
             0x16 => .client_info,
+            0x17 => .query,
+            0x18 => .query_entry,
+            0x19 => .query_end,
+            0x1A => .query_json,
             else => null,
         };
     }
@@ -141,6 +156,7 @@ pub const ReadError = error{
     InvalidBuild,
     InvalidAppBatch,
     InvalidClientInfo,
+    InvalidQuery,
 };
 
 /// Write the 8-byte prefix for a payload of `length` bytes.
@@ -726,6 +742,149 @@ pub const ClientInfo = struct {
     }
 };
 
+// ---------------------------------------------------------------- one-shot queries
+
+/// What a `QUERY` asks for. The commands are the CLI's: `match` (with `paths_only` for `find`), `changed` and
+/// `reconcile` (`FORMAT.socket.md` § QUERIES).
+pub const QueryCommand = enum(u8) {
+    match = 0,
+    changed = 1,
+    reconcile = 2,
+};
+
+/// `QUERY.flags` bit 0: answer with the CLI's JSON document (`QUERY_JSON`) instead of the typed rows.
+pub const query_flag_json: u8 = 0x01;
+/// `QUERY.flags` bit 1: `find` — the JSON document is the names array instead of the entry objects. The typed rows
+/// are identical either way, because an entry carries the name it belongs to.
+pub const query_flag_paths_only: u8 = 0x02;
+/// Every bit this implementation defines. Anything else is refused rather than ignored.
+pub const query_flags_known: u8 = query_flag_json | query_flag_paths_only;
+
+/// `QUERY`'s fixed header: `u8 command`, `u8 flags`, `u16 pattern_len`, `u16 since_len`, `u16 reserved`,
+/// `u64 from`, `u64 to`, then the pattern bytes, the since bytes and (for `reconcile`) the include/exclude section.
+pub const query_header_size = 24;
+
+/// The longest pattern and `--since` string a `QUERY` may carry. Both are human-given and short; a frame that
+/// claims more is a broken frame, and the frame limit is not the only bound worth having.
+pub const query_max_pattern = 4096;
+pub const query_max_since = 64;
+
+/// `QUERY_END`: `u64 count`, `u64 added`, `u64 changed`, `u64 deleted`, `u64 generation`. The three split counts are
+/// zero outside `reconcile`, and `generation` is the state the answer describes.
+pub const query_end_size = 40;
+
+/// A `QUERY` (kind `0x17`, protocol `0x0109`), client to server, in place of `SUBSCRIBE` on its own connection.
+///
+/// The commands are the CLI's, executed against the root's on-disk trio (and batch archive for `reconcile`), so a
+/// client gets the same answer the CLI would print without reading `files.meta`/`files.txt` itself. The server
+/// answers with `QUERY_ENTRY` frames and a `QUERY_END`, or with one `QUERY_JSON` document when `json` is set.
+///
+/// A query is **one-shot**: it does not subscribe, never wakes a sleeping root, and the connection ends after the
+/// answer. A client that needs live changes subscribes (possibly on a second connection) as before.
+pub const Query = struct {
+    command: QueryCommand,
+    flags: u8 = 0,
+    pattern: []const u8 = "",
+    since: []const u8 = "",
+    /// `reconcile`: the consumer's generation, and the inclusive upper bound (`0` = the newest batch).
+    from: u64 = 0,
+    to: u64 = 0,
+    /// `reconcile`: the include/exclude section after the strings, in `SUBSCRIBE`'s layout. Empty is pass-all.
+    filter_section: []const u8 = "",
+
+    pub fn wantsJson(self: Query) bool {
+        return self.flags & query_flag_json != 0;
+    }
+
+    pub fn pathsOnly(self: Query) bool {
+        return self.flags & query_flag_paths_only != 0;
+    }
+
+    pub fn payloadSize(self: Query) usize {
+        return query_header_size + self.pattern.len + self.since.len + self.filter_section.len;
+    }
+
+    pub fn write(self: Query, out: []u8) void {
+        std.debug.assert(out.len == prefix_size + self.payloadSize());
+        writePrefix(out[0..prefix_size], .query, 0, @intCast(self.payloadSize()));
+        const body = out[prefix_size..];
+        body[0] = @intFromEnum(self.command);
+        body[1] = self.flags;
+        std.mem.writeInt(u16, body[2..4], @intCast(self.pattern.len), .little);
+        std.mem.writeInt(u16, body[4..6], @intCast(self.since.len), .little);
+        std.mem.writeInt(u16, body[6..8], 0, .little);
+        std.mem.writeInt(u64, body[8..16], self.from, .little);
+        std.mem.writeInt(u64, body[16..24], self.to, .little);
+        var at: usize = query_header_size;
+        @memcpy(body[at..][0..self.pattern.len], self.pattern);
+        at += self.pattern.len;
+        @memcpy(body[at..][0..self.since.len], self.since);
+        at += self.since.len;
+        @memcpy(body[at..][0..self.filter_section.len], self.filter_section);
+    }
+
+    /// Decode one payload. `pattern`, `since` and `filter_section` borrow from `payload`; a caller that keeps them
+    /// copies them.
+    pub fn read(payload: []const u8) ReadError!Query {
+        if (payload.len < query_header_size) return error.LengthMismatch;
+        const command = switch (payload[0]) {
+            0 => QueryCommand.match,
+            1 => QueryCommand.changed,
+            2 => QueryCommand.reconcile,
+            else => return error.InvalidQuery,
+        };
+        const flags = payload[1];
+        if (flags & ~query_flags_known != 0) return error.InvalidQuery;
+        if (std.mem.readInt(u16, payload[6..8], .little) != 0) return error.InvalidQuery;
+        const pattern_len = std.mem.readInt(u16, payload[2..4], .little);
+        const since_len = std.mem.readInt(u16, payload[4..6], .little);
+        if (pattern_len > query_max_pattern or since_len > query_max_since) return error.InvalidQuery;
+        const at = query_header_size;
+        if (payload.len < at + pattern_len + since_len) return error.LengthMismatch;
+        return .{
+            .command = command,
+            .flags = flags,
+            .pattern = payload[at..][0..pattern_len],
+            .since = payload[at + pattern_len ..][0..since_len],
+            .from = std.mem.readInt(u64, payload[8..16], .little),
+            .to = std.mem.readInt(u64, payload[16..24], .little),
+            .filter_section = payload[at + pattern_len + since_len ..],
+        };
+    }
+};
+
+/// The commit of a typed answer (kind `0x19`, protocol `0x0109`). A client that received its rows applies them when
+/// this frame arrives, for the same reason a batch is not applied before `END_BATCH`: a half-read answer must not be
+/// mistaken for the whole one.
+pub const QueryEnd = struct {
+    count: u64,
+    added: u64 = 0,
+    changed: u64 = 0,
+    deleted: u64 = 0,
+    generation: u64 = 0,
+
+    pub fn write(self: QueryEnd, out: *[prefix_size + query_end_size]u8) void {
+        writePrefix(out[0..prefix_size], .query_end, 0, query_end_size);
+        const body = out[prefix_size..];
+        std.mem.writeInt(u64, body[0..8], self.count, .little);
+        std.mem.writeInt(u64, body[8..16], self.added, .little);
+        std.mem.writeInt(u64, body[16..24], self.changed, .little);
+        std.mem.writeInt(u64, body[24..32], self.deleted, .little);
+        std.mem.writeInt(u64, body[32..40], self.generation, .little);
+    }
+
+    pub fn read(payload: []const u8) ReadError!QueryEnd {
+        if (payload.len != query_end_size) return error.LengthMismatch;
+        return .{
+            .count = std.mem.readInt(u64, payload[0..8], .little),
+            .added = std.mem.readInt(u64, payload[8..16], .little),
+            .changed = std.mem.readInt(u64, payload[16..24], .little),
+            .deleted = std.mem.readInt(u64, payload[24..32], .little),
+            .generation = std.mem.readInt(u64, payload[32..40], .little),
+        };
+    }
+};
+
 // ---------------------------------------------------------------- the handshake
 
 pub const Role = enum(u8) { server = 0, client = 1 };
@@ -1105,6 +1264,103 @@ test "a client info frame round-trips, and its two strings are bounded" {
     @memcpy(&truncated, bytes[0 .. prefix_size + payload_size - 1]);
     try testing.expectError(error.LengthMismatch, ClientInfo.read(truncated[prefix_size..]));
     try testing.expectError(error.LengthMismatch, ClientInfo.read(bytes[prefix_size..][0..4]));
+}
+
+test "a query round-trips all three commands, its two strings and its filter section" {
+    const pattern = "**/*.md";
+    const since = "1h";
+
+    // `match` with a pattern, a `--since` and the json flag: every field present, nothing optionalized away.
+    const match_size = prefix_size + query_header_size + pattern.len + since.len;
+    var match_bytes: [match_size]u8 = undefined;
+    const match_query = Query{
+        .command = .match,
+        .flags = query_flag_json | query_flag_paths_only,
+        .pattern = pattern,
+        .since = since,
+    };
+    try testing.expectEqual(@as(usize, query_header_size + pattern.len + since.len), match_query.payloadSize());
+    match_query.write(&match_bytes);
+    const match_prefix = try readPrefix(match_bytes[0..prefix_size]);
+    try testing.expectEqual(Kind.query, match_prefix.kind);
+    try testing.expectEqual(@as(u32, query_header_size + pattern.len + since.len), match_prefix.length);
+    const match_back = try Query.read(match_bytes[prefix_size..]);
+    try testing.expectEqual(QueryCommand.match, match_back.command);
+    try testing.expect(match_back.wantsJson());
+    try testing.expect(match_back.pathsOnly());
+    try testing.expectEqualStrings(pattern, match_back.pattern);
+    try testing.expectEqualStrings(since, match_back.since);
+    try testing.expectEqual(@as(usize, 0), match_back.filter_section.len);
+
+    // `reconcile` carries the range and the include/exclude section, which is the SUBSCRIBE filter layout verbatim.
+    const filter = [_]u8{ 1, 0, 4, 0, 'd', 'o', 'c', 's', 0, 0 };
+    const reconcile_size = prefix_size + query_header_size + filter.len;
+    var reconcile_bytes: [reconcile_size]u8 = undefined;
+    const reconcile_query = Query{
+        .command = .reconcile,
+        .from = 41,
+        .to = 43,
+        .filter_section = &filter,
+    };
+    reconcile_query.write(&reconcile_bytes);
+    const reconcile_back = try Query.read(reconcile_bytes[prefix_size..]);
+    try testing.expectEqual(QueryCommand.reconcile, reconcile_back.command);
+    try testing.expectEqual(@as(u64, 41), reconcile_back.from);
+    try testing.expectEqual(@as(u64, 43), reconcile_back.to);
+    try testing.expectEqualSlices(u8, &filter, reconcile_back.filter_section);
+    try testing.expectEqual(false, reconcile_back.wantsJson());
+
+    // `changed`: no pattern, a since string, from/to zero.
+    var changed_bytes: [prefix_size + query_header_size + since.len]u8 = undefined;
+    (Query{ .command = .changed, .since = since }).write(&changed_bytes);
+    const changed_back = try Query.read(changed_bytes[prefix_size..]);
+    try testing.expectEqual(QueryCommand.changed, changed_back.command);
+    try testing.expectEqualStrings(since, changed_back.since);
+    try testing.expectEqual(@as(usize, 0), changed_back.pattern.len);
+
+    // A command byte outside the three, a reserved flag, a non-zero reserved word, a name longer than the stage
+    // header claims and a truncated payload are all refused: the layout is exact, never "best effort".
+    var bad_command: [query_header_size]u8 = undefined;
+    @memcpy(&bad_command, reconcile_bytes[prefix_size..][0..query_header_size]);
+    bad_command[0] = 3;
+    try testing.expectError(error.InvalidQuery, Query.read(&bad_command));
+    var bad_flags: [query_header_size]u8 = undefined;
+    @memcpy(&bad_flags, &bad_command);
+    bad_flags[0] = 0;
+    bad_flags[1] = 0x80;
+    try testing.expectError(error.InvalidQuery, Query.read(&bad_flags));
+    var bad_reserved: [query_header_size]u8 = undefined;
+    @memcpy(&bad_reserved, &bad_flags);
+    bad_reserved[1] = 0;
+    bad_reserved[7] = 1;
+    try testing.expectError(error.InvalidQuery, Query.read(&bad_reserved));
+    var lying: [query_header_size + 4]u8 = undefined;
+    @memcpy(lying[0..query_header_size], &bad_reserved);
+    lying[query_header_size] = 0;
+    lying[7] = 0;
+    std.mem.writeInt(u16, lying[2..4], query_max_pattern + 1, .little);
+    try testing.expectError(error.InvalidQuery, Query.read(&lying));
+    try testing.expectError(error.LengthMismatch, Query.read(match_bytes[prefix_size..][0 .. match_bytes.len - prefix_size - 1]));
+    try testing.expectError(error.LengthMismatch, Query.read(match_bytes[prefix_size..][0..8]));
+
+    // The end frame is fixed and its five counters round-trip.
+    var end_bytes: [prefix_size + query_end_size]u8 = undefined;
+    const end = QueryEnd{ .count = 7, .added = 3, .changed = 2, .deleted = 2, .generation = 43 };
+    end.write(&end_bytes);
+    try testing.expectEqual(Kind.query_end, (try readPrefix(end_bytes[0..prefix_size])).kind);
+    const end_back = try QueryEnd.read(end_bytes[prefix_size..]);
+    try testing.expectEqual(@as(u64, 7), end_back.count);
+    try testing.expectEqual(@as(u64, 3), end_back.added);
+    try testing.expectEqual(@as(u64, 2), end_back.changed);
+    try testing.expectEqual(@as(u64, 2), end_back.deleted);
+    try testing.expectEqual(@as(u64, 43), end_back.generation);
+    try testing.expectError(error.LengthMismatch, QueryEnd.read(end_bytes[prefix_size..][0 .. query_end_size - 1]));
+
+    // And the four new kinds decode to themselves.
+    try testing.expectEqual(Kind.query, Kind.fromInt(0x17).?);
+    try testing.expectEqual(Kind.query_entry, Kind.fromInt(0x18).?);
+    try testing.expectEqual(Kind.query_end, Kind.fromInt(0x19).?);
+    try testing.expectEqual(Kind.query_json, Kind.fromInt(0x1A).?);
 }
 
 test "a git event is exactly twenty bytes, and a worktree event is the only variable one" {

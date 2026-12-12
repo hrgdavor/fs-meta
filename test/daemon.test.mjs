@@ -197,7 +197,7 @@ function helloFrame() {
   const bytes = Buffer.alloc(8 + 24);
   bytes.writeUInt16LE(KIND.HELLO, 0);
   bytes.writeUInt32LE(24, 4);
-  bytes.writeUInt16LE(0x0108, 8); // protocol: major 1, minor 8 (adds CLIENT_INFO to 0x0107's frames)
+  bytes.writeUInt16LE(0x0109, 8); // protocol: major 1, minor 8 (adds CLIENT_INFO to 0x0107's frames)
   bytes.writeUInt16LE(ENTRY_SIZE, 10);
   bytes.writeUInt8(0, 12); // hash_algorithm 0 = wyhash64
   bytes.writeUInt8(1, 13); // role 1 = client
@@ -405,7 +405,7 @@ function expectHello(frame) {
   expect(frame.kind).toBe(KIND.HELLO);
   expect(frame.flags).toBe(0);
   expect(frame.length).toBe(24);
-  expect(frame.payload.readUInt16LE(0)).toBe(0x0108);
+  expect(frame.payload.readUInt16LE(0)).toBe(0x0109);
   expect(frame.payload.readUInt16LE(2)).toBe(ENTRY_SIZE);
   expect(frame.payload.readUInt8(5)).toBe(0); // role = server
 }

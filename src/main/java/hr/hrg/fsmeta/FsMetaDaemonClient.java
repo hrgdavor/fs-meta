@@ -12,6 +12,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -24,6 +25,11 @@ import java.util.List;
  * {@code STAGE_BATCH_START}/{@code STAGE_CHANGE_ENTRY}/{@code STAGE_BATCH_END} stream, and acknowledge work with
  * {@link #sendBuildStarted(long)} and {@link #sendBuildDone(long, int)}.</p>
  *
+ * <p>It also asks one-shot {@link Query questions}: {@link #query(Path, Query)} opens a connection of its own, sends
+ * {@code QUERY} in place of {@code SUBSCRIBE}, and returns the whole answer — the same data the CLI's
+ * {@code match}/{@code find}/{@code changed}/{@code reconcile} print. A caller that only wants the current state
+ * therefore decodes neither {@code files.meta} nor {@code files.txt} and does not wake a sleeping root.</p>
+ *
  * <p>Unknown frames raise rather than being skipped: a skipped change or stage entry is a silently wrong
  * consumer. {@code PING} is answered, and {@code ERROR} becomes a {@link ProtocolException} carrying the wire
  * code and word.</p>
@@ -31,16 +37,22 @@ import java.util.List;
 public final class FsMetaDaemonClient implements AutoCloseable {
 
     /**
-     * The fixed protocol major/minor this client speaks ({@code FORMAT.socket.md} § Versioning). {@code 0x0108} adds
-     * the optional {@code CLIENT_INFO} frame; the staged-build and app-batch frames this class already speaks are
-     * older.
+     * The fixed protocol major/minor this client speaks ({@code FORMAT.socket.md} § Versioning). {@code 0x0109} adds
+     * the one-shot query frames; the staged-build, app-batch and {@code CLIENT_INFO} frames this class already speaks
+     * are older.
      */
-    public static final int PROTOCOL = 0x0108;
+    public static final int PROTOCOL = 0x0109;
     /**
      * The first protocol that understands {@code CLIENT_INFO}. The gate is against the <em>server's</em> announced
      * version, not this client's: an older daemon would end the connection on an unknown kind.
      */
     public static final int PROTOCOL_CLIENT_INFO = 0x0108;
+    /**
+     * The first protocol that understands the one-shot query family: {@code QUERY}, {@code QUERY_ENTRY},
+     * {@code QUERY_END} and {@code QUERY_JSON}. {@link #PROTOCOL} carries it, so a query never has to announce a
+     * version of its own.
+     */
+    public static final int PROTOCOL_QUERY = 0x0109;
     /** Subscribe after the daemon's current generation. */
     public static final long LATEST = -1;
     /** The largest stage number a {@code SUBSCRIBE_V2}/{@code SUBSCRIBE_V3} may name. */
@@ -74,6 +86,10 @@ public final class FsMetaDaemonClient implements AutoCloseable {
     private static final int KIND_STAGE_BATCH_END = 0x11;
     private static final int KIND_SUBSCRIBE_V3 = 0x12;
     private static final int KIND_CLIENT_INFO = 0x16;
+    private static final int KIND_QUERY = 0x17;
+    private static final int KIND_QUERY_ENTRY = 0x18;
+    private static final int KIND_QUERY_END = 0x19;
+    private static final int KIND_QUERY_JSON = 0x1a;
 
     private static final int ENTRY_SIZE = 64;
     private static final int MAX_FRAME = 1 << 20;
@@ -84,6 +100,16 @@ public final class FsMetaDaemonClient implements AutoCloseable {
     private static final int CLIENT_INFO_MAX_VERSION = 32;
     /** What this library calls itself unless a caller supplies a {@link ClientIdentity}. */
     private static final String CLIENT_NAME = "fsmeta-java";
+
+    /** {@code QUERY}'s fixed header, and the two UTF-8 caps its variable strings carry on the wire. */
+    private static final int QUERY_HEADER_SIZE = 24;
+    private static final int QUERY_MAX_PATTERN = 4096;
+    private static final int QUERY_MAX_SINCE = 64;
+    /** {@code QUERY.flags} bit 0: answer with the CLI's JSON document. Bit 1: the {@code find} rendering of it. */
+    private static final int QUERY_FLAG_JSON = 0x01;
+    private static final int QUERY_FLAG_PATHS_ONLY = 0x02;
+    /** {@code QUERY_END}: {@code count}, {@code added}, {@code changed}, {@code deleted} and {@code generation}. */
+    private static final int QUERY_END_SIZE = 40;
 
     // ---------------------------------------------------------------- client identity
 
@@ -210,39 +236,50 @@ public final class FsMetaDaemonClient implements AutoCloseable {
         SocketChannel channel = SocketChannel.open(StandardProtocolFamily.UNIX);
         try {
             channel.connect(UnixDomainSocketAddress.of(socket));
-            writeFrame(channel, KIND_HELLO, hello());
-            Frame greeting = readFrame(channel);
-            if (greeting.kind != KIND_HELLO || greeting.payload.length != HELLO_SIZE) {
-                throw new IOException("fs-meta: expected a 24-byte HELLO, got kind 0x"
-                        + Integer.toHexString(greeting.kind));
-            }
-            ByteBuffer hello = littleEndian(greeting.payload);
-            int protocol = Short.toUnsignedInt(hello.getShort());
-            int entrySize = Short.toUnsignedInt(hello.getShort());
-            int hash = Byte.toUnsignedInt(hello.get());
-            hello.position(8); // role, capabilities and reserved are bytes 5..7
-            long generation = hello.getLong();
-            if ((protocol >>> 8) != (PROTOCOL >>> 8)) {
-                throw new IOException("fs-meta: daemon speaks protocol 0x" + Integer.toHexString(protocol));
-            }
-            if (entrySize != ENTRY_SIZE) throw new IOException("fs-meta: daemon entry size " + entrySize);
-            if (hash != 0) throw new IOException("fs-meta: daemon hash algorithm " + hash);
-            if (supportsClientInfo(protocol)) {
+            Greeting greeting = greet(channel);
+            if (supportsClientInfo(greeting.protocol())) {
                 // The identity goes out before SUBSCRIBE so the daemon knows who it is about to replay for, and the
                 // server's own announcement is the gate: an older daemon ends the connection on an unknown kind.
                 writeFrame(channel, KIND_CLIENT_INFO,
                         clientInfoPayload(identity == null ? ClientIdentity.defaults() : identity));
             }
-            long subscribeFrom = fromBatch == LATEST ? generation : fromBatch;
+            long subscribeFrom = fromBatch == LATEST ? greeting.generation() : fromBatch;
             writeFrame(channel, v3 ? KIND_SUBSCRIBE_V3 : 0x0b,
                     v3
                             ? subscribeV3(subscribeFrom, fromStageBatch, stage, builder, include, exclude)
                             : subscribeV2(subscribeFrom, stage, builder, include, exclude));
-            return new FsMetaDaemonClient(channel, stage, generation);
+            return new FsMetaDaemonClient(channel, stage, greeting.generation());
         } catch (IOException | RuntimeException failure) {
             channel.close();
             throw failure;
         }
+    }
+
+    /**
+     * Greet the daemon and validate its greeting — the three checks that decide whether the rest of the connection
+     * can be decoded at all: the same protocol major, the 64-byte entry and the WyHash. Both connection shapes (a
+     * subscriber and a one-shot {@code QUERY}) read it, and a query that drifted from the subscriber's checks would
+     * decode the answer with a layout the client did not agree to.
+     */
+    private static Greeting greet(SocketChannel channel) throws IOException {
+        writeFrame(channel, KIND_HELLO, hello());
+        Frame greeting = readFrame(channel);
+        if (greeting.kind != KIND_HELLO || greeting.payload.length != HELLO_SIZE) {
+            throw new IOException("fs-meta: expected a 24-byte HELLO, got kind 0x"
+                    + Integer.toHexString(greeting.kind));
+        }
+        ByteBuffer hello = littleEndian(greeting.payload);
+        int protocol = Short.toUnsignedInt(hello.getShort());
+        int entrySize = Short.toUnsignedInt(hello.getShort());
+        int hash = Byte.toUnsignedInt(hello.get());
+        hello.position(8); // role, capabilities and reserved are bytes 5..7
+        long generation = hello.getLong();
+        if ((protocol >>> 8) != (PROTOCOL >>> 8)) {
+            throw new IOException("fs-meta: daemon speaks protocol 0x" + Integer.toHexString(protocol));
+        }
+        if (entrySize != ENTRY_SIZE) throw new IOException("fs-meta: daemon entry size " + entrySize);
+        if (hash != 0) throw new IOException("fs-meta: daemon hash algorithm " + hash);
+        return new Greeting(protocol, generation);
     }
 
     /** The generation named in the daemon's greeting. */
@@ -318,11 +355,7 @@ public final class FsMetaDaemonClient implements AutoCloseable {
                             Byte.toUnsignedInt(payload.get()));
                 }
                 case KIND_ERROR -> {
-                    if (frame.payload.length < 2) throw new IOException("fs-meta: short ERROR");
-                    int code = Short.toUnsignedInt(littleEndian(frame.payload).getShort());
-                    String detail = new String(frame.payload, 2, frame.payload.length - 2,
-                            StandardCharsets.UTF_8);
-                    throw new ProtocolException(code, detail);
+                    throw errorFrame(frame.payload);
                 }
                 default -> throw new IOException("fs-meta: unknown frame kind 0x"
                         + Integer.toHexString(frame.kind));
@@ -452,6 +485,280 @@ public final class FsMetaDaemonClient implements AutoCloseable {
         channel.close();
     }
 
+    // ---------------------------------------------------------------- one-shot queries
+
+    /**
+     * One {@code QUERY}: the CLI's {@code match}/{@code find}/{@code changed}/{@code reconcile} asked of the server
+     * instead of read off the trio ({@code FORMAT.socket.md} § QUERIES).
+     *
+     * <p>The record validates itself where it is built, because a nonsensical request has no wire repair: the server
+     * answers {@code ERROR{protocol}}, so checking here turns a round trip and a {@link ProtocolException} into an
+     * {@link IllegalArgumentException} that names the misuse. The rules are the CLI's, and the server's:
+     * {@code match}/{@code find} take a pattern and an optional {@code since}, {@code changed} takes a {@code since}
+     * and nothing else, {@code reconcile} takes {@code from}/{@code to} and the include/exclude filter and refuses a
+     * pattern or a {@code since}, and {@code paths_only} is only a {@code match}/{@code find} flag.</p>
+     *
+     * <p>{@code pattern} is a wildmatch pattern; {@code since} is the CLI's {@code --since} text, ISO-8601 or a
+     * relative {@code 1h}/{@code 30m}/{@code 2d}, interpreted on the <em>server's</em> clock — the one that can agree
+     * with the mtimes the answer carries. {@code to == 0} means the newest retained batch. A null string is the empty
+     * one and a null collection is the empty list, so "no pattern" and "no filter" can be said either way; the
+     * command itself is required.</p>
+     *
+     * @param command which of the CLI's questions this is
+     * @param pattern the wildmatch pattern, empty when the command takes none
+     * @param since the CLI's {@code --since} form, empty when the command takes none
+     * @param from {@code reconcile}: the consumer's generation
+     * @param to {@code reconcile}: the inclusive upper bound, {@code 0} for the newest batch
+     * @param include {@code reconcile}: include patterns (empty is pass-all)
+     * @param exclude {@code reconcile}: exclude patterns (exclude wins)
+     * @param json answer with the CLI's JSON document instead of the typed rows
+     * @param pathsOnly {@code find}: list names rather than entries in the JSON document
+     */
+    public record Query(
+            Command command,
+            String pattern,
+            String since,
+            long from,
+            long to,
+            List<String> include,
+            List<String> exclude,
+            boolean json,
+            boolean pathsOnly) {
+
+        /** The wire command byte: {@code 0} match, {@code 1} changed, {@code 2} reconcile. */
+        public enum Command {
+            MATCH(0),
+            CHANGED(1),
+            RECONCILE(2);
+
+            private final int code;
+
+            Command(int code) {
+                this.code = code;
+            }
+
+            private int code() {
+                return code;
+            }
+        }
+
+        public Query {
+            if (command == null) throw new IllegalArgumentException("a query needs a command");
+            pattern = pattern == null ? "" : pattern;
+            since = since == null ? "" : since;
+            include = include == null ? List.of() : List.copyOf(include);
+            exclude = exclude == null ? List.of() : List.copyOf(exclude);
+            if (from < 0 || to < 0) {
+                // The wire carries both as u64; a negative would silently become a huge generation.
+                throw new IllegalArgumentException("a query generation is unsigned: " + from + ".." + to);
+            }
+            if (pattern.getBytes(StandardCharsets.UTF_8).length > QUERY_MAX_PATTERN) {
+                throw new IllegalArgumentException("a query pattern is at most " + QUERY_MAX_PATTERN
+                        + " UTF-8 bytes");
+            }
+            if (since.getBytes(StandardCharsets.UTF_8).length > QUERY_MAX_SINCE) {
+                throw new IllegalArgumentException("a query since is at most " + QUERY_MAX_SINCE + " UTF-8 bytes");
+            }
+            switch (command) {
+                case MATCH -> {
+                    if (from != 0 || to != 0) {
+                        throw new IllegalArgumentException("match takes no from/to; that range is reconcile's");
+                    }
+                    if (!include.isEmpty() || !exclude.isEmpty()) {
+                        throw new IllegalArgumentException("match takes no include/exclude; that filter is reconcile's");
+                    }
+                }
+                case CHANGED -> {
+                    if (!pattern.isEmpty()) {
+                        throw new IllegalArgumentException("changed takes a since and nothing else");
+                    }
+                    if (from != 0 || to != 0) {
+                        throw new IllegalArgumentException("changed takes a since and nothing else");
+                    }
+                    if (!include.isEmpty() || !exclude.isEmpty()) {
+                        throw new IllegalArgumentException("changed takes a since and nothing else");
+                    }
+                    if (pathsOnly) throw new IllegalArgumentException("paths_only is a match/find flag");
+                    if (since.isEmpty()) {
+                        // `changed` is defined by its timestamp; without one it would mean "everything".
+                        throw new IllegalArgumentException("changed needs a non-empty since");
+                    }
+                }
+                case RECONCILE -> {
+                    if (!pattern.isEmpty() || !since.isEmpty()) {
+                        throw new IllegalArgumentException(
+                                "reconcile takes from/to and a filter, not a pattern or since");
+                    }
+                    if (pathsOnly) throw new IllegalArgumentException("paths_only is a match/find flag");
+                }
+            }
+        }
+
+        /** The CLI's {@code match}: the entries whose names match {@code pattern}, optionally since {@code since}. */
+        public static Query match(String pattern, String since) {
+            return new Query(Command.MATCH, pattern, since, 0, 0, List.of(), List.of(), false, false);
+        }
+
+        /** The CLI's {@code find}: the same query as {@link #match(String, String)}, rendered names-only in JSON. */
+        public static Query find(String pattern, String since) {
+            return new Query(Command.MATCH, pattern, since, 0, 0, List.of(), List.of(), false, true);
+        }
+
+        /** The CLI's {@code changed}: the entries changed since {@code since}, which is therefore required. */
+        public static Query changed(String since) {
+            return new Query(Command.CHANGED, "", since, 0, 0, List.of(), List.of(), false, false);
+        }
+
+        /**
+         * The CLI's {@code reconcile}: fold the batches after {@code from} through {@code to} into one change record,
+         * keeping only names the include/exclude pair admits. {@code to == 0} means the newest retained batch.
+         */
+        public static Query reconcile(long from, long to, List<String> include, List<String> exclude) {
+            return new Query(Command.RECONCILE, "", "", from, to, include, exclude, false, false);
+        }
+
+        /**
+         * The same question answered as the CLI's JSON document ({@code QUERY_JSON}) instead of typed rows. For
+         * {@code find} that document is the names array; the typed rows would have been identical either way,
+         * because an entry already carries its name.
+         */
+        public Query withJson() {
+            return new Query(command, pattern, since, from, to, include, exclude, true, pathsOnly);
+        }
+    }
+
+    /**
+     * The whole answer to one {@link Query}: the typed rows and the commit that says they are complete, or — when
+     * the request asked for JSON — the CLI's document.
+     *
+     * <p>A typed answer is applied only at {@code QUERY_END}, for the same reason a batch is applied at
+     * {@code END_BATCH}: the counts and the generation describe exactly the rows before them, and a half-read answer
+     * must not be mistaken for the whole one. For {@code match}/{@code find}/{@code changed} the three split counts
+     * are zero; for {@code reconcile} they are the change counts and a row's kind is in its entry's change bits
+     * ({@code 0x20} added, {@code 0x40} changed, {@code 0x80} deleted), whose {@code mtimeNs} is {@code 0} because a
+     * change record carries identity, not a post-state mtime.</p>
+     *
+     * <p>{@link #document()} is {@code null} for a typed answer and the CLI's UTF-8 bytes for a {@code QUERY_JSON}
+     * one; a JSON answer carries no typed rows and no counts, because the document <em>is</em> the answer.</p>
+     *
+     * @param rows the typed rows in wire order, empty for a JSON answer
+     * @param count the number of typed rows, as {@code QUERY_END} states it
+     * @param added {@code reconcile}: how many rows are additions
+     * @param changed {@code reconcile}: how many rows are modifications
+     * @param deleted {@code reconcile}: how many rows are deletions
+     * @param generation the state the answer describes
+     * @param document the CLI's JSON document, or {@code null} for a typed answer
+     */
+    public record QueryResult(
+            List<Row> rows,
+            long count,
+            long added,
+            long changed,
+            long deleted,
+            long generation,
+            String document) {
+
+        public QueryResult {
+            rows = rows == null ? List.of() : List.copyOf(rows);
+        }
+
+        /** One typed row: the name exactly as {@code files.txt} stores it, and the entry that describes it. */
+        public record Row(String name, FsMetaEntry entry) {
+        }
+    }
+
+    /**
+     * Ask one question and return the whole answer ({@code FORMAT.socket.md} § QUERIES) — one shot, on a connection
+     * of its own.
+     *
+     * <p>The connection greets like a subscriber, sends {@code QUERY} <em>instead of</em> {@code SUBSCRIBE}, and reads
+     * until {@code QUERY_END}, {@code QUERY_JSON} or {@code ERROR}; it is closed on every path, including a failure,
+     * because a query that left its socket open would look like a subscriber to the daemon. An {@code ERROR} becomes
+     * the same {@link ProtocolException} a subscription raises, so {@code batch-too-old} and {@code batch-gap} read
+     * the same on both paths.</p>
+     *
+     * @param socket the root's Unix socket
+     * @param request the question, already validated by its own constructor
+     * @return the typed rows and their commit, or the requested JSON document
+     * @throws ProtocolException when the server refuses the request with an {@code ERROR} frame
+     */
+    public static QueryResult query(Path socket, Query request) throws IOException {
+        try (SocketChannel channel = SocketChannel.open(StandardProtocolFamily.UNIX)) {
+            channel.connect(UnixDomainSocketAddress.of(socket));
+            // No CLIENT_INFO here: the server reads the frame after HELLO as SUBSCRIBE or QUERY, never as a label.
+            greet(channel);
+            writeFrame(channel, KIND_QUERY, queryPayload(request));
+            List<QueryResult.Row> rows = new ArrayList<>();
+            while (true) {
+                Frame frame = readFrame(channel);
+                switch (frame.kind) {
+                    case KIND_QUERY_ENTRY -> rows.add(queryRow(frame.payload));
+                    case KIND_QUERY_END -> {
+                        if (frame.payload.length != QUERY_END_SIZE) {
+                            throw new IOException("fs-meta: short QUERY_END");
+                        }
+                        ByteBuffer payload = littleEndian(frame.payload);
+                        return new QueryResult(rows, payload.getLong(), payload.getLong(), payload.getLong(),
+                                payload.getLong(), payload.getLong(), null);
+                    }
+                    case KIND_QUERY_JSON -> {
+                        // The document is the whole answer and the frame is terminal; there are no rows to apply.
+                        return new QueryResult(List.of(), 0, 0, 0, 0, 0,
+                                new String(frame.payload, StandardCharsets.UTF_8));
+                    }
+                    case KIND_ERROR -> throw errorFrame(frame.payload);
+                    default -> throw new IOException("fs-meta: expected a QUERY answer, got frame kind 0x"
+                            + Integer.toHexString(frame.kind));
+                }
+            }
+        }
+    }
+
+    /**
+     * Encode a {@code QUERY}: the 24-byte header, the two strings, then — for {@code reconcile} only — the
+     * include/exclude section. The section is written even when both lists are empty: the decoder reads it as
+     * pass-all, and one shape for every reconcile request is one shape to get wrong.
+     */
+    private static byte[] queryPayload(Query request) {
+        byte[] pattern = request.pattern().getBytes(StandardCharsets.UTF_8);
+        byte[] since = request.since().getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteBuffer head = ByteBuffer.allocate(QUERY_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+        head.put((byte) request.command().code());
+        head.put((byte) ((request.json() ? QUERY_FLAG_JSON : 0)
+                | (request.pathsOnly() ? QUERY_FLAG_PATHS_ONLY : 0)));
+        head.putShort((short) pattern.length);
+        head.putShort((short) since.length);
+        head.putShort((short) 0);
+        head.putLong(request.from());
+        head.putLong(request.to());
+        out.writeBytes(head.array());
+        out.writeBytes(pattern);
+        out.writeBytes(since);
+        if (request.command() == Query.Command.RECONCILE) {
+            writePatterns(out, request.include());
+            writePatterns(out, request.exclude());
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * One {@code QUERY_ENTRY}: the entry and its name, the same payload {@code CHANGE_ENTRY} carries. The entry's own
+     * {@code nameLength} must account for the whole payload — that is what makes the frame self-delimiting, and a
+     * prefix that lied about the size must not be turned into a name cut at an arbitrary byte.
+     */
+    private static QueryResult.Row queryRow(byte[] payload) throws IOException {
+        if (payload.length < ENTRY_SIZE) throw new IOException("fs-meta: short QUERY_ENTRY");
+        FsMetaEntry entry = FsMetaCodec.getEntry(littleEndian(payload), 0);
+        int nameLength = entry.nameLength();
+        if (nameLength < 0 || ENTRY_SIZE + nameLength != payload.length) {
+            throw new IOException("fs-meta: QUERY_ENTRY name length " + nameLength
+                    + " does not match its " + payload.length + " bytes");
+        }
+        String name = new String(payload, ENTRY_SIZE, nameLength, StandardCharsets.UTF_8);
+        return new QueryResult.Row(name, entry);
+    }
+
     // ---------------------------------------------------------------- events
 
     /** One server frame, decoded. */
@@ -521,6 +828,10 @@ public final class FsMetaDaemonClient implements AutoCloseable {
     // ---------------------------------------------------------------- frames
 
     private record Frame(int kind, byte[] payload) {
+    }
+
+    /** What the daemon's greeting tells a connection: the protocol it speaks and the generation it describes. */
+    private record Greeting(int protocol, long generation) {
     }
 
     private record Change(String name, int flags) {
@@ -636,6 +947,18 @@ public final class FsMetaDaemonClient implements AutoCloseable {
         }
         String name = new String(payload, ENTRY_SIZE, nameLength, StandardCharsets.UTF_8);
         return new Change(name, flags);
+    }
+
+    /**
+     * One {@code ERROR} payload — {@code u16 code} and a UTF-8 detail — as the exception both connection shapes
+     * raise, so a refusal reads the same whether it ended a subscription or a query. A payload too short to carry the
+     * code is a broken frame rather than an error the server named.
+     */
+    private static IOException errorFrame(byte[] payload) {
+        if (payload.length < 2) return new IOException("fs-meta: short ERROR");
+        int code = Short.toUnsignedInt(littleEndian(payload).getShort());
+        String detail = new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8);
+        return new ProtocolException(code, detail);
     }
 
     private static Frame readFrame(SocketChannel channel) throws IOException {

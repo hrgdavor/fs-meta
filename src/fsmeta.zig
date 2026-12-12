@@ -27,6 +27,7 @@ const validate = @import("validate.zig");
 const scan = @import("scan.zig");
 const engine = @import("engine.zig");
 const query = @import("query.zig");
+const query_exec = @import("query_exec.zig");
 const cache_mod = @import("cache.zig");
 const batch = @import("batch.zig");
 const reconcile = @import("reconcile.zig");
@@ -424,77 +425,102 @@ fn runGlob(
     json: bool,
     paths_only: bool,
 ) !void {
-    var cache = try loadCache(arena, io, root);
-    defer cache.deinit();
-
-    var glob = try query.Glob.compile(gpa, pattern);
-    defer glob.deinit(gpa);
-
-    const now_ns: u64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
-    // A `--since` that does not parse is an error, not "no filter": silently matching everything would answer a
-    // narrower question than the one asked, and the caller would believe it. `runChanged` already refuses.
-    const since_ns = if (since) |s| query.parseSince(s, now_ns) orelse return fail(io, gpa, "invalid since timestamp") else null;
-
-    const results = try query.run(arena, .{
-        .cache = &cache,
-        .glob = &glob,
-        .since_ns = since_ns,
-    });
-    defer arena.free(results);
-
-    if (json) {
-        const out = if (paths_only) try query.toNamesJson(arena, results) else try query.toJson(arena, results);
-        try write(io, out);
-    } else if (paths_only) {
-        for (results) |match| {
-            try write(io, match.name);
-            try write(io, "\n");
-        }
-    } else {
-        for (results) |match| {
-            const line = try std.fmt.allocPrint(arena, "{s} {d} {d} {d}\n", .{
-                match.name,
-                match.entry.mtime_ns,
-                match.entry.size_bytes,
-                match.entry.content_hash,
-            });
-            try write(io, line);
-        }
-        const total = try std.fmt.allocPrint(arena, "{d} names\n", .{results.len});
-        try write(io, total);
-    }
+    // One executor for the CLI and the socket (`query_exec.zig`): the command's meaning, the wildmatch, `--since`
+    // and the JSON document are defined there, so `fsmeta match` and `QUERY{command=match}` cannot drift apart.
+    const outcome = query_exec.execute(arena, io, root, .{
+        .command = .match,
+        .pattern = pattern,
+        .since = since orelse "",
+    }, .{ .json = json, .paths_only = paths_only }, nowNs(io)) catch |err| return queryFailure(io, gpa, err);
+    try printOutcome(io, arena, outcome, if (paths_only) .paths else .entries, !paths_only);
 }
 
 /// Load the trio, run a since-only query, and print one line per match (or a JSON array with --json).
 fn runChanged(io: std.Io, arena: std.mem.Allocator, gpa: std.mem.Allocator, root: []const u8, since_arg: []const u8, json: bool) !void {
-    var cache = try loadCache(arena, io, root);
-    defer cache.deinit();
+    const outcome = query_exec.execute(arena, io, root, .{
+        .command = .changed,
+        .since = since_arg,
+    }, .{ .json = json }, nowNs(io)) catch |err| return queryFailure(io, gpa, err);
+    try printOutcome(io, arena, outcome, .entries, true);
+}
 
-    const now_ns: u64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
-    const since_ns = query.parseSince(since_arg, now_ns) orelse return fail(io, gpa, "invalid since timestamp");
+/// The CLI's reference clock: the one `parseSince`'s relative forms are measured against.
+fn nowNs(io: std.Io) u64 {
+    return @intCast(std.Io.Clock.real.now(io).nanoseconds);
+}
 
-    const results = try query.run(arena, .{
-        .cache = &cache,
-        .glob = null,
-        .since_ns = since_ns,
-    });
-    defer arena.free(results);
+/// Map the executor's failures onto the CLI's vocabulary, unchanged.
+///
+/// A missing or invalid trio stays the **raw error** (`error.TrioMissing`, `error.TrioInvalid`): that name is what the
+/// CLI has always reported (the tests pin it), and it is more useful than a sentence that hides which of the two
+/// happened. An unparseable `--since` keeps its sentence, and the executor's request-shape error is a usage failure.
+fn queryFailure(io: std.Io, gpa: std.mem.Allocator, err: anyerror) anyerror!void {
+    switch (err) {
+        error.NoTrio => return error.TrioMissing,
+        error.InvalidTrio => return error.TrioInvalid,
+        error.InvalidSince => return fail(io, gpa, "invalid since timestamp"),
+        error.InvalidRequest => return fail(io, gpa, "invalid query: this command does not take that argument"),
+        else => return err,
+    }
+}
 
-    if (json) {
-        const out = try query.toJson(arena, results);
-        try write(io, out);
-    } else {
-        for (results) |match| {
-            const line = try std.fmt.allocPrint(arena, "{s} {d} {d} {d}\n", .{
-                match.name,
-                match.entry.mtime_ns,
-                match.entry.size_bytes,
-                match.entry.content_hash,
-            });
-            try write(io, line);
-        }
-        const total = try std.fmt.allocPrint(arena, "{d} names\n", .{results.len});
-        try write(io, total);
+/// How the rows of an answer are rendered in text. The JSON path never reaches this: the executor already built the
+/// document, and printing it is the whole answer.
+const OutcomeStyle = enum { entries, paths, changes };
+
+fn printOutcome(io: std.Io, arena: std.mem.Allocator, outcome: query_exec.Outcome, style: OutcomeStyle, footer: bool) !void {
+    switch (outcome) {
+        .refused => |refusal| switch (refusal.code) {
+            .batch_too_old => {
+                const message = try std.fmt.allocPrint(arena, "batch-too-old: batches start at {d}, so generation {d} cannot be reconciled from\n", .{ refusal.first, refusal.from });
+                try write(io, message);
+                // A refusal is a failure: a consumer that reads exit 0 would treat "rescan" as "nothing changed".
+                std.process.exit(1);
+            },
+            .batch_gap => {
+                const message = try std.fmt.allocPrint(arena, "batch-gap: no batch {d}; the archive holds {d}..{d}\n", .{ refusal.to, refusal.first, refusal.last });
+                try write(io, message);
+                // A refusal is a failure: a consumer that reads exit 0 would treat "rescan" as "nothing changed".
+                std.process.exit(1);
+            },
+        },
+        .answer => |answer| {
+            if (answer.json) |document| {
+                try write(io, document);
+                return;
+            }
+            for (answer.rows) |row| {
+                switch (style) {
+                    .paths => {
+                        try write(io, row.name);
+                        try write(io, "\n");
+                    },
+                    .entries => {
+                        const line = try std.fmt.allocPrint(arena, "{s} {d} {d} {d}\n", .{
+                            row.name,
+                            row.entry.mtime_ns,
+                            row.entry.size_bytes,
+                            row.entry.content_hash,
+                        });
+                        try write(io, line);
+                    },
+                    .changes => {
+                        const kind = switch (row.entry.flags_word & 0xE0) {
+                            0x20 => "added",
+                            0x40 => "changed",
+                            0x80 => "deleted",
+                            else => "changed",
+                        };
+                        const line = try std.fmt.allocPrint(arena, "{s} {s}\n", .{ kind, row.name });
+                        try write(io, line);
+                    },
+                }
+            }
+            if (footer) {
+                const total = try std.fmt.allocPrint(arena, "{d} names\n", .{answer.rows.len});
+                try write(io, total);
+            }
+        },
     }
 }
 
@@ -812,204 +838,18 @@ fn runReconcile(
     include_patterns: []const []const u8,
     exclude_patterns: []const []const u8,
 ) !void {
-    const from = std.fmt.parseInt(usize, from_arg, 10) catch return fail(io, gpa, "from must be a number");
-
-    const batches_dir = try openBatchesDir(io, root);
-    defer batches_dir.close(io);
-
-    var first: usize = 0;
-    var last: usize = 0;
-    var count: usize = 0;
-    var iter = batches_dir.iterate();
-    while (try iter.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-        const number = std.fmt.parseInt(usize, entry.name, 16) catch continue;
-        if (count == 0 or number < first) first = number;
-        if (count == 0 or number > last) last = number;
-        count += 1;
-    }
-
-    if (count == 0) {
-        try write(io, if (json) "[]\n" else "0 names\n");
-        return;
-    }
-
-    const to = if (to_arg) |value|
-        std.fmt.parseInt(usize, value, 10) catch return fail(io, gpa, "to must be a number")
-    else
-        last;
-
-    checkRange(first, last, from, to) catch |err| switch (err) {
-        error.BatchTooOld => {
-            const message = try std.fmt.allocPrint(arena, "batch-too-old: batches start at {d}, so generation {d} cannot be reconciled from\n", .{ first, from });
-            try write(io, message);
-            // A refusal is a failure: a consumer that reads exit 0 would treat "rescan" as "nothing changed".
-            std.process.exit(1);
-        },
-        error.BatchGap => {
-            const message = try std.fmt.allocPrint(arena, "batch-gap: no batch {d}; the archive holds {d}..{d}\n", .{ to, first, last });
-            try write(io, message);
-            // A refusal is a failure: a consumer that reads exit 0 would treat "rescan" as "nothing changed".
-            std.process.exit(1);
-        },
-    };
-
-    var events: std.ArrayListUnmanaged(reconcile.Event) = .empty;
-    errdefer events.deinit(arena);
-    for (from + 1 .. to + 1) |n| {
-        const dir_name = try std.fmt.allocPrint(arena, "{x:0>8}", .{n});
-        var batch_dir = batches_dir.openDir(io, dir_name, .{ .iterate = true }) catch {
-            const message = try std.fmt.allocPrint(arena, "batch-gap: no batch {d}\n", .{n});
-            try write(io, message);
-            // A refusal is a failure: a consumer that reads exit 0 would treat "rescan" as "nothing changed".
-            std.process.exit(1);
-        };
-        defer batch_dir.close(io);
-
-        const meta = try readOptional(io, batch_dir, format.meta_file, arena) orelse continue;
-        const txt = try readOptional(io, batch_dir, format.txt_file, arena) orelse continue;
-        const plan = try batch.decode(arena, meta, txt);
-        defer {
-            arena.free(plan.entries);
-            arena.free(plan.names);
-        }
-        const batch_events = try batch.toEvents(arena, plan);
-        try events.appendSlice(arena, batch_events);
-    }
-
-    // The baseline is the consumer's own state at `from`, given as a trio: without it a name that changed and changed
-    // back still reports `changed`, which is the event history rather than the difference.
-    var store = BaselineStore{};
-    defer store.deinit();
-    var baseline: ?reconcile.Baseline = null;
-    if (baseline_root) |baseline_path| {
-        try store.load(arena, io, baseline_path);
-        baseline = .{ .context = &store, .lookup = BaselineStore.lookup };
-    }
-
-    const changes = try reconcile.collapse(arena, events.items, baseline);
-    defer arena.free(changes);
-
-    // Apply the consumer's include/exclude filter: a markdown checker asks for `*.md` and receives
-    // only markdown changes, not the whole tree.
-    var filtered: []const reconcile.Change = changes;
-    var filter: ?filter_mod.Filter = null;
-    if (include_patterns.len > 0 or exclude_patterns.len > 0) {
-        const f = try filter_mod.Filter.compile(arena, include_patterns, exclude_patterns);
-        filter = f;
-        var out: std.ArrayListUnmanaged(reconcile.Change) = .empty;
-        defer out.deinit(arena);
-        for (changes) |c| {
-            if (f.matches(c.name)) try out.append(arena, c);
-        }
-        filtered = try out.toOwnedSlice(arena);
-        defer arena.free(filtered);
-    }
-
-    if (json) {
-        var out: std.Io.Writer.Allocating = .init(arena);
-        errdefer out.deinit();
-        const writer = &out.writer;
-        try writer.writeAll("[\n");
-        for (filtered, 0..) |change, index| {
-            if (index > 0) try writer.writeAll(",\n");
-            try writer.writeAll("  {\"name\": ");
-            try jsonWriteString(writer, change.name);
-            const kind = switch (change.kind) {
-                .added => "added",
-                .changed => "changed",
-                .deleted => "deleted",
-            };
-            try writer.print(", \"kind\": \"{s}\"}}", .{kind});
-        }
-        try writer.writeAll("\n]\n");
-        try write(io, out.written());
-        return;
-    }
-
-    for (filtered) |change| {
-        const kind = switch (change.kind) {
-            .added => "added",
-            .changed => "changed",
-            .deleted => "deleted",
-        };
-        const line = try std.fmt.allocPrint(arena, "{s} {s}\n", .{ kind, change.name });
-        try write(io, line);
-    }
-    const total = try std.fmt.allocPrint(arena, "{d} names\n", .{filtered.len});
-    try write(io, total);
+    const from = std.fmt.parseInt(u64, from_arg, 10) catch return fail(io, gpa, "from must be a number");
+    const to = if (to_arg) |value| std.fmt.parseInt(u64, value, 10) catch return fail(io, gpa, "to must be a number") else 0;
+    const outcome = query_exec.execute(arena, io, root, .{
+        .command = .reconcile,
+        .from = from,
+        .to = to,
+        .include = include_patterns,
+        .exclude = exclude_patterns,
+        .baseline_root = baseline_root,
+    }, .{ .json = json }, nowNs(io)) catch |err| return queryFailure(io, gpa, err);
+    try printOutcome(io, arena, outcome, .changes, true);
 }
-
-test "a batch range is refused rather than silently shortened" {
-    // Everything the archive has.
-    try checkRange(1, 3, 0, 3);
-    try checkRange(1, 3, 1, 3);
-    // Nothing to do.
-    try checkRange(1, 3, 3, 3);
-    // The baseline predates the archive.
-    try std.testing.expectError(error.BatchTooOld, checkRange(2, 3, 0, 2));
-    // The range reaches a batch the archive does not have.
-    try std.testing.expectError(error.BatchGap, checkRange(1, 3, 1, 4));
-}
-
-
-/// The state a consumer recorded at `from`, keyed by the same root-relative name a batch uses.
-const BaselineStore = struct {
-    allocator: std.mem.Allocator = undefined,
-    by_name: std.StringHashMapUnmanaged(reconcile.Identity) = .{},
-
-    fn deinit(self: *BaselineStore) void {
-        self.by_name.deinit(self.allocator);
-    }
-
-    /// Loads `<root>/.fs-meta` and rebuilds each name's identity exactly as `batch.toEvents` does: the flags word with the
-    /// change bits cleared, so a file is REGULAR_FILE or SYMLINK (plus CONTENT_KNOWN when the hash is known and HASH_LF when
-    /// the file is stored with LF), and a directory is IS_DIR.
-    fn load(self: *BaselineStore, arena: std.mem.Allocator, io: std.Io, root: []const u8) !void {
-        self.allocator = arena;
-        var cache = try loadCache(arena, io, root);
-        defer cache.deinit();
-
-        var files = cache.files.iterator();
-        while (files.next()) |entry| {
-            const state = entry.value_ptr.*;
-            var flags: u32 = switch (state.kind) {
-                .regular_file => format.flags.regular_file,
-                .symlink => format.flags.symlink,
-                .dir => format.flags.is_dir,
-            };
-            if (state.content_hash != null) flags |= format.flags.content_known;
-            if (state.hash_lf) flags |= format.flags.hash_lf;
-            // The key is copied: the cache dies at the end of this function and its keys are the cache's own
-            // (`Cache.load` duplicates them, `Cache.deinit` frees them), so a borrowed key here would leave a map of
-            // dangling names and a baseline that silently matches nothing. Directory keys below are formatted for
-            // the same reason.
-            try self.by_name.put(arena, try arena.dupe(u8, entry.key_ptr.*), .{
-                .contentHash = state.content_hash orelse 0,
-                .sizeBytes = state.size_bytes,
-                .flags = flags,
-            });
-        }
-
-        var dirs = cache.dirs.iterator();
-        while (dirs.next()) |entry| {
-            const name = entry.key_ptr.*;
-            if (name.len == 0) continue; // the root itself is not a name a batch carries
-            const stored = try std.fmt.allocPrint(arena, "{s}/", .{name});
-            try self.by_name.put(arena, stored, .{
-                .contentHash = 0,
-                .sizeBytes = 0,
-                .flags = format.flags.is_dir,
-            });
-        }
-    }
-
-    fn lookup(context: *anyopaque, name_hash: u64, name: []const u8) ?reconcile.Identity {
-        _ = name_hash; // the map is by name: the hash only orders the trio
-        const self: *BaselineStore = @ptrCast(@alignCast(context));
-        return self.by_name.get(name);
-    }
-};
 
 /// `fsmeta stage status|scan|diff <root> [--stage N] [--json]`.
 ///

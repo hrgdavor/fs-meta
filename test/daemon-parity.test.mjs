@@ -47,7 +47,7 @@ const ENTRY_SIZE = 64;
 const STATE_NAMES = ['off', 'asleep', 'waking', 'watching'];
 
 /** The daemon's protocol: major 1, minor 8 adds `CLIENT_INFO` to the 0x0107 frames (`wire.zig`). */
-const DAEMON_PROTOCOL = 0x0108;
+const DAEMON_PROTOCOL = 0x0109;
 
 const scratchDirs = [];
 const children = [];

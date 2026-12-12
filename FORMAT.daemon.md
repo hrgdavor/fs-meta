@@ -1,4 +1,4 @@
-# `FORMAT.daemon.md` — the fs-meta daemon
+﻿# `FORMAT.daemon.md` — the fs-meta daemon
 
 **Status:** implemented; this file is the reference a later session reads instead of the plan
 (`plans/archive/daemon.md`), which records the decisions and how they were reached.
@@ -27,6 +27,7 @@ scheduler, scan-on-change loop, socket server, control plane or second writer. `
 daemon, not a daemon.
 
 ---
+
 
 ## 1. Two directories, and the difference matters
 
@@ -443,6 +444,10 @@ the CLI exits with (§ 6), so the two halves of one contract are one table.
 | `root.wake`        | `root`                                                                                             | `root`                                                                   |
 | `root.status`      | `root`                                                                                             | `root`                                                                   |
 | `daemon.shutdown`  | —                                                                                                  | `message`                                                                |
+| `query.match`      | `root`, `pattern`, optional `since`                                                                 | `result`: the `match --json` document                                    |
+| `query.find`       | `root`, `pattern`, optional `since`                                                                 | `result`: the `find --json` names document                               |
+| `query.changed`    | `root`, `since`                                                                                     | `result`: the `changed --json` document                                  |
+| `query.reconcile`  | `root`, `from`; optional `to`, `include`, `exclude`                                                 | `result`: the `reconcile --json` change records                           |
 
 `root` is an id or a root path; both are accepted because a person types whichever they have.
 
@@ -698,6 +703,34 @@ reports an unmapped `NTSTATUS` and aborts the process — so "connect and see" i
 dead daemon left behind.
 
 ---
+
+
+### 4d. `query.*`: the CLI's queries over the control plane
+
+The four query commands of the CLI are available as control requests, so a script that already talks to the daemon
+does not have to read `files.meta`/`files.txt` itself. They run the **same executor** as the CLI and as the socket
+`QUERY` frame (`FORMAT.socket.md` § QUERIES), against the root's on-disk trio (and its batch archive for
+`query.reconcile`), and answer with the CLI's own JSON document under `result`:
+
+```json
+{"v":1,"ok":true,"result":[{ "name": "a.txt", "mtime_ns": …, "size_bytes": 1, "content_hash": … }]}
+```
+
+- `query.match` takes `pattern` and an optional `since` (`ISO-8601` or relative `1h`/`30m`/`2d`); `result` is the
+  `match --json` array.
+- `query.find` is the same query with `result` as the names array (`find --json`).
+- `query.changed` takes `since` and nothing else; an absent or unparseable one is a refusal, never "everything".
+- `query.reconcile` takes `from` and an optional `to` (`0`/absent = the newest batch), plus optional `include`/
+  `exclude` arrays in `wildmatch` syntax. Its two range refusals keep the CLI's words and answer `code = 1` with
+  `batch-too-old:`/`batch-gap:` at the start of the message, because the control plane has no data-refusal code of its
+  own (`2` and `3` in the socket protocol do carry them).
+- `--baseline` is **not** available here: it names a second directory on the server's disk, which a client of the
+  control plane must not be able to choose. The collapse then answers the event history, as the CLI's `--baseline`-less
+  form does.
+
+A root with no published trio is a refusal (`no trio under … yet`), and a query answers from the **last published**
+generation: it does not wake a sleeping root (the CLI behaves the same; `root wake` or a subscriber is what makes a
+root current).
 
 ## 5. Lifecycle, crash safety and reaping
 
